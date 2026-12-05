@@ -60,6 +60,8 @@ TTA_SHIFTS = 2                    # 1..5 cyclic option rotations; 5 fully cancel
 NUM_SHARDS = 1                    # split the test set over several sessions if one is too slow
 SHARD_INDEX = 0
 RUN_TAG = "jev27b"
+ENSEMBLE_WEIGHTS = "auto"         # "auto" (fit on shared validation rows) | "equal" | {"jev27b": 0.6, "gemma4": 0.4}
+ENSEMBLE_CALIBRATE = "auto"       # "auto" | list of tags whose letter bias is removed at merge time, e.g. ["gemma4"]
 SEED = 42
 
 # %%
@@ -410,14 +412,26 @@ langs = ["bn", "bilingual", "en"] if PROMPT_LANG == "auto" else [PROMPT_LANG]
 if not TR:
     langs = ["bn"]
 calibs = [False, True] if CALIBRATE == "auto" else [bool(CALIBRATE)]
-results = {}
+results, val_slots = {}, {}
+
+
+def save_val_probs(lp):
+    """Validation probabilities (+ gold) so other models/notebooks can be ensembled on the same rows."""
+    with (OUTPUT / f"val_probs_{RUN_TAG}.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["id", *LETTERS, "answer"])
+        writer.writerows([r["id"], *(f"{x:.6f}" for x in np.exp(p)), r["answer"]] for r, p in zip(val_rows, lp))
+
+
 if val_rows:
     for lang in langs:
         slot, perms = score(val_rows, lang, 1, label=f"val[{lang}]")
+        val_slots[lang] = (slot, perms)
         for c in calibs:
             results[(lang, c)] = accuracy(val_rows, aggregate(slot, perms, c))
             print(f"val acc  lang={lang:9s} calibrate={c!s:5s}  {results[(lang, c)]:.4f}")
     BEST_LANG, BEST_CALIB = max(results, key=lambda k: (results[k], -langs.index(k[0]), not k[1]))
+    save_val_probs(aggregate(*val_slots[BEST_LANG], False))  # raw; the merge step decides on calibration
 else:
     BEST_LANG, BEST_CALIB = langs[0], calibs[0]
 print(f"Using prompt language '{BEST_LANG}', calibrate={BEST_CALIB}")
@@ -488,6 +502,7 @@ elif DO_TRAIN:
 if (DO_TRAIN or FT_ADAPTER_DIR) and val_rows:
     slot, perms = score(val_rows, BEST_LANG, 1, label="val[ft]")
     print("val acc after fine-tuning:", accuracy(val_rows, aggregate(slot, perms, BEST_CALIB)))
+    save_val_probs(aggregate(slot, perms, False))
 
 
 # %% Predict the test set (this shard), save probabilities
@@ -509,23 +524,73 @@ save_probs(OUTPUT / f"probs_{RUN_TAG}{suffix}.csv", shard_ids, test_lp)
 print("Predicted letters:", {c: int((test_lp.argmax(1) == k).sum()) for k, c in enumerate(LETTERS)})
 
 # %% Merge shards / ensemble runs → submission.csv
-# Every probs_<tag>[_shardXofN].csv found here or under /kaggle/input is merged per tag; tags that cover every
-# test id are averaged (log-prob mean). Attach earlier sessions' outputs to combine shards or models.
-groups = defaultdict(dict)
-for f in sorted(set(INPUT.rglob("probs_*.csv")) | set(OUTPUT.glob("probs_*.csv"))):
-    tag = re.sub(r"_shard\d+of\d+$", "", f.stem[len("probs_"):])
-    with f.open(encoding="utf-8") as handle:
-        for r in csv.DictReader(handle):
-            groups[tag][r["id"]] = np.log(np.clip([float(r[c]) for c in LETTERS], 1e-9, 1))
-complete = {t: g for t, g in groups.items() if set(submission_ids) <= g.keys()}
-for t, g in groups.items():
-    print(f"{t}: {len(g):,}/{len(submission_ids):,} ids" + ("" if t in complete else "  (incomplete, skipped)"))
+# Every probs_<tag>[_shardXofN].csv (test) found here or under /kaggle/input is merged per tag; tags covering every
+# test id are ensembled. If val_probs_<tag>.csv files (same validation rows, with gold answers) exist for those
+# tags, per-tag calibration and ensemble weights are chosen on them; otherwise equal weights are used.
+from itertools import product
+
+
+def read_probs(pattern):
+    groups, gold = defaultdict(dict), {}
+    for f in sorted(set(INPUT.rglob(pattern)) | set(OUTPUT.glob(pattern))):
+        tag = re.sub(r"_shard\d+of\d+$", "", f.stem.split("probs_", 1)[1])
+        with f.open(encoding="utf-8") as handle:
+            for r in csv.DictReader(handle):
+                groups[tag][r["id"]] = np.log(np.clip([float(r[c]) for c in LETTERS], 1e-9, 1))
+                if r.get("answer"):
+                    gold[r["id"]] = LETTERS.index(r["answer"])
+    return groups, gold
+
+
+def debias(lp):
+    """Remove each letter's average log-prob over the set (assumes gold letters roughly uniform)."""
+    lp = lp - lp.mean(0, keepdims=True)
+    return lp - np.log(np.exp(lp).sum(1, keepdims=True))
+
+
+test_groups, _ = read_probs("probs_*.csv")
+test_groups = {t: g for t, g in test_groups.items() if not t.startswith("val_")}
+val_groups, val_gold = read_probs("val_probs_*.csv")
+complete = {t: g for t, g in test_groups.items() if set(submission_ids) <= g.keys()}
+for t, g in test_groups.items():
+    print(f"{t}: {len(g):,}/{len(submission_ids):,} test ids" + ("" if t in complete else "  (incomplete, skipped)"))
+
 if complete:
-    total = sum(np.array([g[i] for i in submission_ids]) for g in complete.values()) / len(complete)
+    tags = sorted(complete)
+    T = {t: np.array([complete[t][i] for i in submission_ids]) for t in tags}
+    shared = sorted(set(val_gold).intersection(*[val_groups.get(t, {}).keys() for t in tags]))
+    have_val = len(shared) >= 100
+    V = {t: np.array([val_groups[t][i] for i in shared]) for t in tags} if have_val else {}
+    y = np.array([val_gold[i] for i in shared]) if have_val else None
+    acc = lambda lp: float((lp.argmax(1) == y).mean())
+
+    calib = set(ENSEMBLE_CALIBRATE) if isinstance(ENSEMBLE_CALIBRATE, (list, tuple, set)) else set()
+    if ENSEMBLE_CALIBRATE == "auto" and have_val:
+        calib = {t for t in tags if acc(debias(V[t])) > acc(V[t])}
+    for t in tags:
+        if t in calib:
+            T[t] = debias(T[t])
+            if have_val:
+                V[t] = debias(V[t])
+        if have_val:
+            print(f"  val acc {t:12s} {acc(V[t]):.4f}  (calibrated: {t in calib})  on {len(shared)} shared rows")
+
+    if isinstance(ENSEMBLE_WEIGHTS, dict):
+        w = {t: float(ENSEMBLE_WEIGHTS.get(t, 0.0)) for t in tags}
+    elif ENSEMBLE_WEIGHTS == "auto" and have_val and len(tags) > 1:
+        grid = [c for c in product(range(11), repeat=len(tags)) if sum(c) == 10]
+        score_of = lambda c: acc(sum(c[k] / 10 * V[t] for k, t in enumerate(tags)))
+        best = max(grid, key=lambda c: (score_of(c), -max(c)))  # ties → the more even blend
+        w = {t: best[k] / 10 for k, t in enumerate(tags)}
+        print(f"  val acc ensemble {score_of(best):.4f} with weights {w} (coarse grid; noisy on few rows)")
+    else:
+        w = {t: 1 / len(tags) for t in tags}
+    total = sum(w[t] * T[t] for t in tags)
     with (OUTPUT / "submission.csv").open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(["id", "answer"])
         writer.writerows((i, LETTERS[k]) for i, k in zip(submission_ids, total.argmax(1)))
-    print(f"Wrote submission.csv from {sorted(complete)}")
+    print(f"Wrote submission.csv from {w}, calibrated {sorted(calib)}")
+    print("Predicted letters:", {c: int((total.argmax(1) == k).sum()) for k, c in enumerate(LETTERS)})
 else:
     print("No complete set of predictions yet: run the remaining shards and attach their outputs.")

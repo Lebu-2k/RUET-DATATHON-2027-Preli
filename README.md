@@ -4,6 +4,7 @@
 |---|---|
 | `jev_prep_upload.ipynb` | One-time, Internet ON: downloads AutoTrust-Labs/JEV-27B-VL from ModelScope and uploads it as a private Kaggle Model. |
 | `jev27b_bangla_vqa.ipynb` | Main submission notebook (offline): NLLB Bangla→English translation, JEV-27B-VL in 4-bit with the JEV System 1 adapter + decision head, prompt-language/calibration choice on held-out train rows, optional extra LoRA, option-rotation TTA, shards, ensembling. |
+| `gemma4_export_cell.ipynb` | Cell to paste at the end of the Gemma-4-26B-A4B notebook: exports its test probs and scores the same 300 validation rows, for ensembling. |
 | `bangla_vqa_lora.ipynb` | Smaller alternative: Qwen3.5-4B with LoRA fine-tuning. |
 | `*.py` | Same notebooks as plain scripts (`# %%` cells). `python3 py2nb.py file.py` rebuilds the `.ipynb`. |
 
