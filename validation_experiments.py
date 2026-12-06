@@ -53,7 +53,15 @@
 # notebook's general permutation mapping reproduces it exactly.
 
 # %%
-# ============================ EXPERIMENT SWITCHES ============================
+# ============================ PRESET ============================
+# "scout3h": a broad first look in ~3 GPU hours. Every experiment runs on V1's 100 validation questions; a GPU
+#            experiment is skipped if starting it would exceed SCOUT_BUDGET_H (estimated from the measured speed).
+#            Use it to find what is worth confirming; it cannot prove gains smaller than ~3–4 points.
+# "full":    the 300-row tuning split + holdout design below (multi-session).
+PRESET = "scout3h"
+SCOUT_BUDGET_H = 3.0
+
+# ============================ EXPERIMENT SWITCHES (used as-is by "full") ============================
 RUN_DATA_ANALYSIS = True        # CPU: distributions, question types, duplicates
 RUN_TEXT_BASELINES = True       # CPU: random / majority / longest-option / text-only classifier
 RUN_BASELINE = True             # V1 exact reproduction on V100 + baseline on the tuning split
@@ -117,6 +125,25 @@ EXPENSIVE_OPTUNA_TRIALS = 12
 EXPENSIVE_OPTUNA_TIME_H = 3.0
 EXTERNAL_VAL_PROBS = None       # None = auto-find *val_probs*.npy (V100/V300 order) from other models
 
+if PRESET == "scout3h":
+    # Planned order and estimated GPU minutes at V1's 4.5 s/question (100 questions per experiment):
+    #   load + checks ~10 | baseline 8 | 5 prompt wordings 38 | prefill 8 | 5 option orders ~12 | no-image 2 |
+    #   resolution 280 + 1120 ~17 | EXIF (only if any image needs it) 0–8 | full+tiles ~15 | 1-shot retrieval ~15 |
+    #   option-text (50 q) ~6 | combined best ~0–15 | CPU: calibration, Optuna, meta-models ~5   → ≈ 2.5–2.9 h
+    VALIDATION_MODE = SCREEN_MODE = "quick"
+    PROMOTE_TOP_K = 1
+    PROMOTE_MIN_GAIN = 0.02     # ≥ 2 questions out of 100 before a change is carried forward
+    PROMPT_VARIANTS = ["detailed_bn", "bilingual", "english", "ocr_focus", "elimination"]
+    SOFT_GRID = [280, 1120]
+    VIEW_GRID = ["tiles"]
+    FEWSHOT_GRID = [(1, "qsim")]
+    FEWSHOT_DEMO_FORMATS = ["letter"]
+    OPTION_TEXT_ROWS = 50
+    CHEAP_OPTUNA_TRIALS = 60
+    META_OPTUNA_TRIALS = 8
+    RUN_FEWSHOT = RUN_IMAGE_TTA = RUN_OPTION_TEXT = True
+    RUN_THINKING = RUN_OCR = RUN_OPTUNA_EXPENSIVE = RUN_HOLDOUT_CONFIRM = False
+
 # %% Environment: offline mode, dependencies, GPUs
 import gc
 import glob
@@ -140,6 +167,7 @@ os.environ["HF_DATASETS_OFFLINE"] = "1"
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
+RUN_START = time.time()
 INPUT = Path(os.environ.get("KAGGLE_INPUT_DIR", "/kaggle/input"))
 OUTPUT = Path(os.environ.get("KAGGLE_OUTPUT_DIR", "/kaggle/working"))
 CACHE_DIR = OUTPUT / "exp_cache"
@@ -302,7 +330,7 @@ if hash_file.is_file():
     _h = np.load(hash_file, allow_pickle=True)
     DHASH = dict(zip(_h["ids"], _h["h"]))
 else:
-    DHASH = {r["id"]: dhash(r) for r in tqdm(train_data + test_data, desc="dHash")}
+    DHASH = {r["id"]: dhash(r) for r in tqdm(train_data, desc="dHash (train)")}
     np.savez(hash_file, ids=np.array(list(DHASH)), h=np.stack(list(DHASH.values())))
 
 
@@ -446,6 +474,7 @@ def summary_row(exp_id, ref=BASELINE_ID):
     acc = R["correct"].mean()
     lo, hi = boot_ci(R["correct"])
     row = dict(exp=exp_id, desc=R["desc"], n=len(R["ids"]), acc=acc, ci95=f"[{lo:.3f}, {hi:.3f}]",
+               gpu_min=round(GPU_MIN.get(exp_id, 0.0), 1) if "GPU_MIN" in globals() else None,
                macro_f1=f1_score(R["y"], R["pred"], labels=range(5), average="macro", zero_division=0))
     if ref in RESULTS and ref != exp_id:
         common = [i for i in R["ids"] if i in set(RESULTS[ref]["ids"])]
@@ -487,7 +516,7 @@ def results_table(exp_ids=None, ref=BASELINE_ID):
     rows = [summary_row(e, ref) for e in (exp_ids or RESULTS)]
     df = pd.DataFrame(rows)
     cols = [c for c in ["exp", "desc", "n", "acc", "ci95", "macro_f1", "delta", "delta_ci", "mcnemar_p", "wins",
-                        "losses", "sec_per_img", "test_hours"] if c in df]
+                        "losses", "gpu_min", "sec_per_img", "test_hours"] if c in df]
     return df[cols].round(4)
 
 
@@ -1135,13 +1164,31 @@ def aggregate(LPo, method="mean_logprob"):
 def evaluate(exp_id, cfg, ids, desc, perms=None, agg="mean_logprob", group=""):
     """Run (missing) inference for cfg on ids, aggregate, register. Returns the summary row."""
     reqs = expand(cfg, ids, perms)
+    t0 = time.time()
     run_requests(cfg, reqs, desc=exp_id)
+    GPU_MIN[exp_id] = (time.time() - t0) / 60
     C = collect(cfg, ids, perms)
     if len(C["ids"]) < len(ids):
         print(f"  {exp_id}: {len(ids) - len(C['ids'])} rows missing (failed requests) — scored on the rest")
     scores = aggregate(to_original(C["V"], C["perms"]), agg)
     return register(exp_id, C["ids"], scores, desc, sec_per_row=C["sec"],
                     prompts_per_row=len(C["perms"]), config=dict(cfg, n_perms=len(C["perms"])), group=group)
+
+
+GPU_MIN = {}   # wall-clock minutes of NEW inference per experiment (0 when everything came from the cache)
+NOIMG = {}
+
+
+def budget_ok(name, prompts, factor=1.0):
+    """Scout preset: skip a GPU experiment if its estimated time would exceed the remaining budget."""
+    if PRESET != "scout3h":
+        return True
+    sec = RESULTS[BASELINE_ID]["sec_per_row"] if BASELINE_ID in RESULTS and RESULTS[BASELINE_ID]["sec_per_row"] else 4.5
+    est = prompts * sec * factor / 60
+    left = (SCOUT_BUDGET_H * 3600 - (time.time() - RUN_START)) / 60
+    ok = est <= left
+    print(f"[budget] {name}: ~{est:.0f} min estimated, {left:.0f} min left → {'RUN' if ok else 'SKIP'}")
+    return ok
 
 
 def cfg_with(**kw):
@@ -1226,7 +1273,7 @@ if RUN_TOKEN_CHECKS:
     print("Last 6 input tokens:", [tok.decode([int(t)]) for t in enc["input_ids"][0, -6:]],
           "| image tokens:", int((enc["input_ids"] == getattr(processor, "image_token_id", -1)).sum()))
     agree, mass = 0, []
-    n_chk = min(20, len(SCREEN))
+    n_chk = min(10 if PRESET == "scout3h" else 20, len(SCREEN))
     with torch.inference_mode():
         for rid in SCREEN[:n_chk]:
             p, im = build_prompt(ROW[rid], (0, 1, 2, 3, 4), BASE_CONFIG)
@@ -1269,6 +1316,7 @@ def promote(prefix, variants, key_name):
     return best, keep_it
 
 
+RUN_PROMPT_ABLATIONS = RUN_PROMPT_ABLATIONS and budget_ok("prompt wordings", len(PROMPT_VARIANTS or PROMPTS) * len(SCREEN))
 if RUN_PROMPT_ABLATIONS:
     names = PROMPT_VARIANTS or [n for n in PROMPTS if n != "v1_original"]
     best_prompt, better = promote("A_prompt", {n: cfg_with(prompt=n) for n in names}, "prompt")
@@ -1276,6 +1324,7 @@ if RUN_PROMPT_ABLATIONS:
         BEST["prompt"] = best_prompt
 
 # %% Section 6a — answer-scoring modes (bare letter / " A" / "উত্তর:" prefill / combined)
+RUN_SCORING_MODES = RUN_SCORING_MODES and budget_ok("scoring modes (prefill)", len(TUNE))
 if RUN_SCORING_MODES:
     C = collect(BEST, TUNE)
     if len(C["ids"]) == len(TUNE):
@@ -1298,6 +1347,7 @@ if RUN_SCORING_MODES:
                    group="C"))
 
 # %% Section 6b — option-order TTA, aggregation methods, position bias
+RUN_OPTION_TTA = RUN_OPTION_TTA and budget_ok("5 option orders", len(TUNE), 1.8 if USE_PREFIX else 4)
 if RUN_OPTION_TTA:
     cfg5 = dict(BEST, n_perms=5)
     perms = cyclic_perms(5)
@@ -1345,6 +1395,7 @@ if RUN_OPTION_TTA:
         assert np.allclose(back[list(perm)], log_softmax_np(z)[0, 0]), "permutation mapping bug"
 
 # %% Section 6c — language-prior subtraction (no-image pass; contrastive / PMI-style scoring)
+RUN_NOIMAGE_PRIOR = RUN_NOIMAGE_PRIOR and budget_ok("no-image pass", len(TUNE), 0.3)
 if RUN_NOIMAGE_PRIOR:
     print(evaluate("G_text_only_model", dict(BEST, noimg=True), TUNE, "same prompt WITHOUT the image", group="G"))
     Ci, Cn = collect(BEST, TUNE), collect(dict(BEST, noimg=True), TUNE)
@@ -1359,16 +1410,26 @@ if RUN_NOIMAGE_PRIOR:
                  None, 2, BEST, "G")
 
 # %% Section 7a — image resolution (max_soft_tokens)
+RUN_RESOLUTION = RUN_RESOLUTION and budget_ok("image resolution", len(SCREEN), sum({70: .2, 140: .3, 280: .55, 560: 1, 1120: 2.3}[x] for x in SOFT_GRID) + 1)
 if RUN_RESOLUTION:
     best_soft, better = promote("D_soft", {str(s): dict(BEST, soft=s) for s in SOFT_GRID if s != BEST["soft"]},
                                 "max_soft_tokens")
     if better:
         BEST["soft"] = int(best_soft)
-    best_img, better = promote("D_img", {"exif": dict(BEST, img="exif")}, "image loading")
-    if better:
-        BEST["img"] = "exif"
+    def _differs(rid):
+        with Image.open(DATA / ROW[rid]["image"]) as im:
+            return (im.getexif().get(274, 1) != 1 or im.mode in ("P", "LA", "RGBA", "PA") or max(im.size) > 2048)
+    n_diff = sum(_differs(i) for i in TUNE)
+    print(f"Images whose EXIF-corrected loading differs from V1's: {n_diff}/{len(TUNE)}")
+    if n_diff:
+        best_img, better = promote("D_img", {"exif": dict(BEST, img="exif")}, "image loading")
+        if better:
+            BEST["img"] = "exif"
+    else:
+        print("  → identical inputs for every question; EXIF experiment skipped (no effect possible).")
 
 # %% Section 7b — image views / visual TTA (centre crop, full + 2×2 tiles) and view ensembling
+RUN_IMAGE_TTA = RUN_IMAGE_TTA and budget_ok("image views", len(SCREEN), sum({"center": 1, "tiles": 2.2}[v] for v in VIEW_GRID))
 if RUN_IMAGE_TTA:
     best_view, better = promote("D_view", {v: dict(BEST, view=v) for v in VIEW_GRID}, "view")
     Cf = collect(BEST, TUNE)
@@ -1385,6 +1446,7 @@ if RUN_IMAGE_TTA:
         BEST["view"] = best_view
 
 # %% Section 5b — in-context learning (real one/few-shot; demos only from the support pool)
+RUN_FEWSHOT = RUN_FEWSHOT and budget_ok("few-shot", len(SCREEN), sum(k + 1 for k, _ in FEWSHOT_GRID) * 1.1)
 if RUN_FEWSHOT:
     variants = {f"{k}shot_{s}": dict(BEST, shots=k, strategy=s) for k, s in FEWSHOT_GRID}
     best_fs, better = promote("E_fewshot", variants, "shots/strategy")
@@ -1438,6 +1500,7 @@ def option_text_scores(rid, cfg):
     return rec
 
 
+RUN_OPTION_TEXT = RUN_OPTION_TEXT and budget_ok("option-text likelihood", OPTION_TEXT_ROWS, 1.6)
 if RUN_OPTION_TEXT:
     ids = SCREEN[:OPTION_TEXT_ROWS]
     recs = [option_text_scores(i, BEST) for i in tqdm(ids, desc="option-text likelihood")]
@@ -1454,6 +1517,7 @@ if RUN_OPTION_TEXT:
                  sec + (Cl["sec"] or 0), 6, BEST, "F")
 
 # %% Section 7c — OCR (local only): tesseract 'ben' if installed, else Gemma self-transcription (diagnostic)
+RUN_OCR = RUN_OCR and budget_ok("OCR", OCR_ROWS, 6)
 if RUN_OCR:
     ocr_ids = [i for i in SCREEN if qtype(ROW[i]) == "ocr"][:OCR_ROWS] or SCREEN[:OCR_ROWS]
     engine = None
@@ -1484,6 +1548,7 @@ if RUN_OCR:
                    group="H"))
 
 # %% Section 5c — thinking mode (diagnostic, small subset; next-token scoring after a closed thought)
+RUN_THINKING = RUN_THINKING and budget_ok("thinking", THINK_ROWS, 15)
 if RUN_THINKING:
     ids = SCREEN[:THINK_ROWS]
     print(evaluate("I_nothink_subset", BEST, ids, "thinking off (same subset)", group="I"))
@@ -1814,6 +1879,7 @@ if RUN_OPTUNA_EXPENSIVE:
 
 # %% Section 10 — best combined configuration on the tuning split
 COMBINED = None
+RUN_COMBINED = RUN_COMBINED and budget_ok("combined configuration", len(TUNE), 2)
 if RUN_COMBINED:
     n_perm = 1
     if RUN_OPTION_TTA:
@@ -1838,6 +1904,48 @@ if RUN_COMBINED:
         register("Z_combined_pp_nested", Cz["ids"], oof, "combined + Optuna post-processing (nested CV)",
                  Cz["sec"], Cz["V"].shape[1], COMBINED, "Z", fitted=True)
         PP_COMBINED, _ = optuna_postproc(Cz, y, np.arange(len(y)), CHEAP_OPTUNA_TRIALS, noimg is not None, noimg)
+
+# %% Scout summary — one line per technique: worth pursuing or not?
+def scout_summary():
+    tab = results_table()
+    if "delta" not in tab:
+        return tab
+    tab = tab[(tab["n"] == len(SPLITS["quick"])) & ~tab["exp"].str.contains("_screen_|_ref_current_best|E00_")]
+    # keep one row per idea: drop duplicates of the current best and minor aggregator variants
+    tab = tab[~tab["exp"].str.match(r"^(B_perm1_|B_perm[23]_(?!mean_logprob)|C_letter$|J_pp_raw$)")]
+    base_sec = RESULTS[BASELINE_ID]["sec_per_row"] if BASELINE_ID in RESULTS else None
+    if base_sec and "sec_per_img" in tab:
+        tab = tab.assign(cost_x=(tab["sec_per_img"] / base_sec).round(1))
+    screen_name = lambda e: re.sub(r"^(A_prompt|D_soft|D_img|D_view|E_fewshot)_", r"\1_screen_", e)
+    tab = tab.assign(gpu_min=[round(GPU_MIN.get(e, 0) + GPU_MIN.get(screen_name(e), 0), 1) for e in tab["exp"]])
+
+    def verdict(r):
+        if pd.isna(r.get("delta")):
+            return ""
+        if r["delta"] >= 0.03 and r["wins"] >= 2 * max(r["losses"], 1) and r["wins"] - r["losses"] >= 3:
+            return "PROMISING -> confirm on 300"
+        if r["delta"] >= 0.01:
+            return "maybe (small)"
+        if r["delta"] <= -0.02:
+            return "WORSE -> drop"
+        return "no clear effect"
+    tab = tab.assign(verdict=tab.apply(verdict, axis=1)).sort_values("delta", ascending=False)
+    cols = [c for c in ["exp", "desc", "acc", "delta", "wins", "losses", "mcnemar_p", "cost_x", "gpu_min",
+                        "verdict"] if c in tab]
+    return tab[cols]
+
+
+if PRESET == "scout3h" and RESULTS:
+    st = scout_summary()
+    if BASELINE_ID in RESULTS:
+        print(f"Scout run: {(time.time() - RUN_START) / 3600:.2f} h so far ({sum(GPU_MIN.values()):.0f} min of new "
+              f"inference). V1 baseline on these questions: {RESULTS[BASELINE_ID]['correct'].mean():.3f}")
+    print("cost_x = seconds per question relative to the V1 baseline (what it would cost on the test set); "
+          "gpu_min = minutes this run spent on it.")
+    print(st.to_string(index=False))
+    st.to_csv(OUTPUT / "scout_summary.csv", index=False)
+    print("How to read: 100 questions -> a change must win clearly more questions than it loses. 'PROMISING' "
+          "items are the ones to re-test with PRESET='full' (300 questions + holdout).")
 
 # %% Section 10b — consolidated results table
 table = results_table() if RESULTS else pd.DataFrame()

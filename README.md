@@ -20,6 +20,8 @@
 - Qwen3.5-4B — https://huggingface.co/Qwen/Qwen3.5-4B (Apache-2.0)
 
 ### Validation notebook: how to run
+**Quick start (default, one session, ~3 h):** `PRESET = "scout3h"` tests 12 ideas on V1's 100 validation questions and writes `scout_summary.csv` (one verdict per idea). Re-test the PROMISING ones with `PRESET = "full"`, which uses the multi-session design below.
+
 1. Attach the competition data and the Gemma 4 31B model (unsloth bnb-4bit) as Kaggle inputs; Internet OFF; GPU T4×2.
 2. If the image lacks transformers ≥ 5.17 / bitsandbytes / optuna, attach a dataset of wheels and set `WHEELS_DIR`.
 3. Session 1: defaults. Save Version. Session 2: attach Session 1's output, turn on `RUN_FEWSHOT`, `RUN_IMAGE_TTA`, `RUN_OPTION_TEXT`. Final session: `RUN_HOLDOUT_CONFIRM = True`.

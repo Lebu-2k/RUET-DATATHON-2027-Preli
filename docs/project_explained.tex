@@ -38,6 +38,9 @@
 \section*{Short answer first: how long will the three sessions take?}
 \addcontentsline{toc}{section}{Short answer: how long will the three sessions take?}
 
+\textbf{Quick option:} the notebook's default is now a 3-hour ``scout'' run that tests 12 ideas on 100 questions each
+(Section~\ref{sec:scout}). The table below is for the full, more precise three-session design.
+
 All times below are \textbf{estimates}. They are extrapolated from the one speed we have actually measured
 for Gemma~4~31B on Kaggle's two T4 GPUs: about \textbf{4.5 seconds per question} (from your teammate's V1
 notebook). The validation notebook prints the real speed (\texttt{sec\_per\_img}) for every experiment, so after
@@ -641,6 +644,55 @@ proves is that the code runs, the mappings are correct, the cache resumes (a sec
 took 20 seconds), batching equals one-at-a-time, the shared-prefix trick is exact, and both option-text code paths
 agree exactly. What is still \textbf{unverified} on the real 31B: the exact speed of everything, thinking-mode
 delimiters, OCR quality, tiles, and image-similarity timing.
+
+%=====================================================================
+\section{The 3-hour scout run (default preset)}\label{sec:scout}
+The notebook now starts with \texttt{PRESET = "scout3h"}: one Kaggle session that gives a first verdict on many ideas
+in about three hours. Every experiment uses V1's 100 validation questions, the same 100 for every idea, so each one
+costs roughly one baseline pass (about 7.5 minutes at 4.5~s per question).
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}L r@{}}
+\toprule
+\textbf{Experiment (in run order)} & \textbf{Est.\ minutes} \\
+\midrule
+Loading the model, data checks, self-tests & $\approx$10 \\
+V1 baseline on the 100 questions (should be close to 0.86) & 8 \\
+5 prompt wordings (detailed, bilingual, English, read-the-text, eliminate-wrong-options) & 38 \\
+Answer-reading modes (letter, space-letter, ``Answer:'' prefill) & 8 \\
+5 option orders + 6 ways of combining them + position-bias report & $\approx$12 \\
+No-image pass and language-prior correction & 2 \\
+Image resolution 280 and 1120 (vs.\ 560) & $\approx$17 \\
+EXIF-corrected images (skipped automatically if no image needs it) & 0--8 \\
+Full image + four zoomed tiles & $\approx$15 \\
+One retrieved example question (few-shot) & $\approx$15 \\
+Option-text likelihood (50 questions) & $\approx$6 \\
+Best combination of the above & 0--15 \\
+CPU only: calibration, Optuna post-processing, monotone meta-models & $\approx$5 \\
+\midrule
+\textbf{Total} & \textbf{$\approx$2.5--2.9 h} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\textbf{A built-in time guard.} After the baseline the notebook knows the real speed. Before each GPU experiment it
+estimates the minutes needed; if that would push the run past \texttt{SCOUT\_BUDGET\_H = 3.0} hours, it prints
+\texttt{SKIP} and moves on. The run therefore ends on time even if Kaggle's GPUs are slower than expected; skipped
+items are simply missing from the summary.
+
+\textbf{The output.} \texttt{scout\_summary.csv} has one line per idea: accuracy, the change versus V1
+(\texttt{delta}), questions won and lost, the cost per question relative to V1 (\texttt{cost\_x}), the minutes spent,
+and a verdict:
+\begin{itemize}
+\item \textbf{PROMISING}: at least +3 points, at least twice as many wins as losses, and at least 3 more wins than losses.
+      These are worth re-testing on 300 questions with \texttt{PRESET = "full"}.
+\item \textbf{maybe (small)}: +1 to +3 points: too small to see on 100 questions; only worth it combined with others.
+\item \textbf{no clear effect} / \textbf{WORSE}: drop them.
+\end{itemize}
+\begin{warnbox}[What 100 questions can and cannot tell you]
+A scout run reliably finds big effects (about 4 or more points) and clear harms. It cannot prove a 1--2 point gain:
+that needs the 300-question confirmation. Treat the verdicts as ``where to spend effort next'', not as final scores.
+\end{warnbox}
 
 %=====================================================================
 \section{The three sessions in detail}\label{sec:sessions}
