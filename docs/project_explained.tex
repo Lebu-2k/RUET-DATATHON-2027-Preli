@@ -1,0 +1,808 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,tabularx,longtable,array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[most]{tcolorbox}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage{listings}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{idea}{HTML}{1F6FB2}
+\definecolor{warn}{HTML}{B45309}
+\definecolor{good}{HTML}{15803D}
+\newtcolorbox{idea}[1][]{colback=idea!5,colframe=idea!70,title={#1},fonttitle=\bfseries,breakable}
+\newtcolorbox{warnbox}[1][]{colback=warn!6,colframe=warn!75,title={#1},fonttitle=\bfseries,breakable}
+\newtcolorbox{keybox}[1][]{colback=good!5,colframe=good!70,title={#1},fonttitle=\bfseries,breakable}
+\lstset{basicstyle=\ttfamily\small,breaklines=true,frame=single,columns=fullflexible}
+\setlist{itemsep=2pt,topsep=4pt}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\setlength{\parskip}{4pt}
+
+\title{\textbf{Bangla Visual Question Answering:\\ what we built, why, and how long it takes}\\[4pt]
+\large A beginner's guide to every step of our datathon work so far}
+\author{RUET CSE Fest Datathon 2027 (preliminary round) --- team notes}
+\date{December 2026}
+
+\begin{document}
+\sloppy
+\maketitle
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section*{Short answer first: how long will the three sessions take?}
+\addcontentsline{toc}{section}{Short answer: how long will the three sessions take?}
+
+All times below are \textbf{estimates}. They are extrapolated from the one speed we have actually measured
+for Gemma~4~31B on Kaggle's two T4 GPUs: about \textbf{4.5 seconds per question} (from your teammate's V1
+notebook). The validation notebook prints the real speed (\texttt{sec\_per\_img}) for every experiment, so after
+the first hour of Session~1 you will know whether these numbers are too high or too low.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l L r@{}}
+\toprule
+\textbf{Session} & \textbf{What runs (default switches)} & \textbf{Estimated time} \\
+\midrule
+1 & Model loading, data analysis, V1 baseline (300 questions), 11 prompt variants, scoring modes, 5 option orders,
+    no-image pass, image resolutions 280/1120, EXIF image loading, all CPU analyses (calibration, Optuna,
+    meta-models) & \textbf{4.5 -- 7 h} \\
+2 & Everything from Session 1 again (free: read from the saved cache), image embeddings, few-shot examples
+    (8 variants), image crops/tiles, option-text likelihood & \textbf{6 -- 8.5 h} \\
+  & \quad optional: thinking mode (+30--45 min), OCR (+30--45 min) & \\
+3 & Final check on the 300 untouched ``holdout'' questions: V1 baseline vs.\ our best combination & \textbf{1.5 -- 2 h} \\
+\midrule
+  & \textbf{Total GPU time} & \textbf{about 12 -- 18 h} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Kaggle stops any single session after 12 hours, so every session above fits. Your weekly GPU quota on Kaggle
+(shown on your account page; historically about 30 hours per week) is the real constraint: the three sessions
+use roughly half of it, and the final test-set submission run needs another 5--10 hours (Section~\ref{sec:sessions}
+breaks all of this down line by line and explains how to make it faster).
+
+%=====================================================================
+\section{The competition in plain words}
+
+\textbf{The task.} Each example is a photo (often from Bangladeshi news), a question written in Bangla, and five
+answer options labelled A--E, also in Bangla. Exactly one option is correct. Our program must pick the right letter.
+This kind of task is called \emph{Visual Question Answering} (VQA), here in a \emph{multiple-choice} format.
+
+\textbf{The data.}
+\begin{itemize}
+\item \texttt{train.jsonl}: 2,976 questions \emph{with} the correct answer (we can learn from these and test on them).
+\item \texttt{test.jsonl}: 3,947 questions \emph{without} answers. We predict these and submit a CSV.
+\item \texttt{sample\_submission.csv}: the format of that CSV (one row per test id, one letter).
+\end{itemize}
+
+\textbf{The score.} \emph{Accuracy}: the fraction of test questions answered correctly. 0.80 means 80\% right.
+Guessing randomly gives 0.20 (one in five).
+
+\textbf{The rules that shape everything we did.}
+\begin{itemize}
+\item Only open-weight models that run \emph{inside} the Kaggle notebook. No ChatGPT, Gemini, Claude or any other
+      online AI service.
+\item The notebook must run \emph{offline} (Internet switched off). So the model files must be attached to the
+      notebook beforehand as a Kaggle ``Model'' or ``Dataset''.
+\item No hand-written answer rules (``if the question mentions X answer B'') and no hard-coded test answers.
+\item Cite every external model and dataset you use.
+\end{itemize}
+
+\textbf{The hardware.} Kaggle gives two NVIDIA T4 GPUs with 16~GB of memory each (about 15~GB usable), 12 hours per
+session. A T4 is an older, modest GPU: it cannot use the \texttt{bfloat16} number format and has no
+FlashAttention, which is why several of our fixes exist.
+
+%=====================================================================
+\section{The machine-learning ideas you need (and nothing more)}
+
+\subsection{A model is a function with many adjustable numbers}
+A machine-learning model is a function: input goes in, output comes out. What makes it ``learn'' is that the
+function contains millions or billions of adjustable numbers called \textbf{parameters} (or \textbf{weights}).
+\emph{Training} means adjusting those numbers so the outputs match known correct answers. \emph{Inference} means
+using the finished model to make predictions. Almost everything we did is \textbf{inference}: we take a model that
+someone else already trained (at enormous cost) and learn how to \emph{ask} it questions well.
+
+\subsection{Neural networks, deep learning and transformers}
+A \textbf{neural network} is a model built from many simple layers stacked on top of each other; ``deep'' learning
+just means many layers. The specific architecture behind today's language models is the \textbf{transformer}.
+Its key operation, \emph{attention}, lets every word look at every other word (and every image patch) to decide what
+is relevant. You do not need the maths: just remember that more layers and parameters usually means a smarter
+but slower and bigger model.
+
+\subsection{Tokens and the tokenizer}
+Models do not read letters; they read \textbf{tokens}: chunks of text such as a word, part of a word, or a
+punctuation mark. Each token has an id number. For example, in Gemma~4 the letter \texttt{A} is token 236776 and
+\texttt{\textvisiblespace A} (space then A) is a \emph{different} token, 562. This detail matters later: when we read
+the model's answer we must look at exactly the right token ids.
+
+\subsection{Large language models predict the next token}
+A \textbf{large language model} (LLM) does one thing: given a sequence of tokens, it outputs a score for every
+possible next token (Gemma has about 262,000 tokens in its vocabulary). Those raw scores are called
+\textbf{logits}. Writing a whole answer is just repeating ``pick the next token, append it, ask again''
+(this is \emph{generation}).
+
+\subsection{From logits to probabilities: softmax}
+Logits can be any number. The \textbf{softmax} function turns them into probabilities that are positive and add
+up to 1:
+\[
+  p_i = \frac{e^{z_i}}{\sum_j e^{z_j}} .
+\]
+\begin{idea}[Worked example]
+Suppose after reading a question the model's logits for the five letters are
+A $=2.0$, B $=1.0$, C $=0.5$, D $=-1.0$, E $=0.0$. Then $e^{z}$ is $7.39,\ 2.72,\ 1.65,\ 0.37,\ 1.00$ (sum $13.12$),
+so the probabilities are
+A $=0.563$, B $=0.207$, C $=0.126$, D $=0.028$, E $=0.076$. The model's answer is A, with 56\% confidence.
+\end{idea}
+We often use the \textbf{log-probability} $\log p_i$ instead of $p_i$ because adding log-probabilities is the
+same as multiplying probabilities and is numerically safer.
+
+\subsection{Scoring multiple choice by reading the letter logits}
+Instead of letting the model write a free answer (slow, and it might write something unexpected), we build a
+prompt that ends exactly where the answer letter should appear, run the model \emph{once}, and look only at the
+five logits for the tokens A, B, C, D, E. The largest one is our prediction. This is called
+\textbf{letter-logit scoring}. It is fast (one forward pass, no generation), never produces an invalid answer, and
+gives us probabilities we can calibrate and combine. Every Gemma notebook in this project uses it.
+
+\subsection{Vision-language models and image tokens}
+A \textbf{vision-language model} (VLM) is an LLM with an extra image encoder. The picture is cut into small
+patches; the encoder turns them into vectors that the language model treats like extra tokens (``soft tokens'').
+In Gemma~4 the number of these image tokens is controlled by \texttt{max\_soft\_tokens}, which may be
+70, 140, 280, 560 or 1120. More image tokens means more detail (helpful for reading small text in a photo) but a
+slower model. V1 used 560, which gives about 550 image tokens.
+
+\subsection{Fine-tuning and LoRA}
+\textbf{Fine-tuning} means continuing training on your own data. Training all 30 billion parameters is impossible on
+a T4. \textbf{LoRA} (Low-Rank Adaptation) freezes the original weights and trains small ``adapter'' matrices
+added to some layers, typically less than 1\% of the parameters. The main LoRA settings are its \emph{rank}
+$r$ (size of the adapter, e.g.\ 16), \emph{alpha} (its strength, e.g.\ 32), the \emph{learning rate} (how big each
+update step is) and the number of \emph{epochs} (passes over the training data).
+
+\subsection{Quantization: fitting a 31-billion-parameter model on two small GPUs}
+Each parameter is normally stored in 16 bits (2 bytes), so 31 billion parameters need about 62~GB: far more than
+two T4s (32~GB). \textbf{4-bit quantization} stores each weight in 4 bits instead, about 17~GB in total, at a small
+cost in quality. The library that does this is \texttt{bitsandbytes}; the file we use is the pre-quantized
+\texttt{unsloth/gemma-4-31B-it-unsloth-bnb-4bit}. The model is then split across both GPUs
+(\texttt{device\_map="auto"}).
+
+\subsection{Number formats: fp16 and bf16}
+GPUs do arithmetic in 16-bit formats for speed. \texttt{bfloat16} (bf16) is what most modern models are trained
+in, but the T4 does not support it. We therefore convert everything to \texttt{float16} (fp16). Doing this
+conversion carelessly is what crashed one of V1's cells (it ran out of memory); we fixed it by moving very large
+tensors through CPU memory while converting them.
+
+\subsection{The KV cache}
+While a transformer reads a prompt it computes, for every token and every layer, two vectors called
+\emph{keys} and \emph{values}. Storing them (the \textbf{KV cache}) means that if two prompts start with exactly
+the same tokens, the shared beginning only has to be computed once. For Gemma~4~31B this cache is about
+0.9~MB per token, so a 700-token prompt needs roughly 0.6~GB. We use this trick heavily (Section~\ref{sec:prefix}).
+
+\subsection{Validation: how we know if something helps}
+We cannot see the test answers, so we hide part of the training data from every decision and measure accuracy
+on it. That hidden part is a \textbf{validation set}. Two dangers:
+\begin{itemize}
+\item \textbf{Noise.} With only 100 questions, one question is 1 percentage point. Luck alone moves the score by
+  several points. We quantify this with confidence intervals (Section~\ref{sec:stats}).
+\item \textbf{Overfitting to the validation set.} If you try 100 ideas and keep the one with the best validation
+  score, part of its ``gain'' is luck. That is why we also keep an untouched \textbf{holdout} set that is only used
+  once, at the very end.
+\end{itemize}
+\textbf{Leakage} means information about the answer sneaking into the model's input or into a choice (e.g.\ showing
+the model a validation question \emph{with its answer} as an example). Leakage makes validation scores look better
+than the true test score.
+
+%=====================================================================
+\section{Attempt 1: a small model fine-tuned with LoRA (Qwen3.5-4B)}
+
+\textbf{Notebook:} \texttt{bangla\_vqa\_lora.ipynb}.
+
+\textbf{Idea.} Take a small 4-billion-parameter vision-language model (Qwen3.5-4B), which fits easily on a T4,
+and fine-tune it with LoRA on the 2,976 training questions so it learns this dataset's style.
+
+\textbf{What it does, step by step.}
+\begin{enumerate}
+\item Holds out 12\% of the training questions as validation (\texttt{VAL\_FRACTION = 0.12}).
+\item Measures zero-shot accuracy first (before any training), so the gain from training is visible.
+\item Trains LoRA adapters (rank 16, alpha 32, dropout 0.05, learning rate $10^{-4}$, 2 epochs, effective batch
+      size 8) to put a high probability on the correct letter.
+\item At test time uses letter-logit scoring with up to 5 \textbf{option rotations} (explained in
+      Section~\ref{sec:tta}) and averages the results.
+\item Images are resized so the longest side is 640 pixels, a balance between reading small text and speed.
+\end{enumerate}
+
+\textbf{Why we moved on.} A 4B model knows much less about Bangladesh, Bangla text and the world than a 27--31B
+model. Fine-tuning helps it learn the format, but it cannot add the missing knowledge. You then asked for a
+much larger model.
+
+%=====================================================================
+\section{Attempt 2: JEV-27B-VL with Bangla-to-English translation}
+
+\subsection{What JEV-27B-VL is}
+JEV-27B-VL (AutoTrust-Labs, on ModelScope, Apache-2.0 licence) is the 27-billion-parameter Qwen3.8 vision-language
+model plus two extra pieces: a ``System~1'' LoRA adapter and a small \emph{decision head} (a learned bias and
+temperature for the answer letters). It was designed for quick multiple-choice decisions.
+
+\subsection{Getting a 52~GB model onto Kaggle}
+The model lives on ModelScope (a Chinese model hub), not on Kaggle, and submissions must run offline. So we wrote a
+\textbf{one-time preparation notebook} (\texttt{jev\_prep\_upload.ipynb}) that runs \emph{with} Internet on:
+\begin{enumerate}
+\item checks there is at least 58~GB of free disk;
+\item downloads the weights and the adapter from ModelScope;
+\item uploads them to your account as a private \textbf{Kaggle Model}, using your Kaggle API key stored as a
+      Kaggle \emph{secret} (never written in the code).
+\end{enumerate}
+The submission notebook then simply attaches that Kaggle Model.
+
+\subsection{Translating the questions first}
+You asked whether translating Bangla to English first would help, since many models are stronger in English. We
+added \textbf{NLLB-200} (Meta's ``No Language Left Behind'' translation model, 1.3B parameters, CC-BY-NC-4.0) to
+translate every question and option, cached the translations to a file, and let the notebook \emph{choose} the
+prompt language automatically (\texttt{PROMPT\_LANG = "auto"}): Bangla, English, or both, whichever scored best on
+300 held-out training questions.
+
+\subsection{Problems we hit and how we fixed them}
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}L L@{}}
+\toprule
+\textbf{Problem} & \textbf{Fix} \\
+\midrule
+The notebook could not find the attached model (``Attach the JEV-27B-VL model\ldots'') &
+Rewrote the search to look for the model's files anywhere under \texttt{/kaggle/input}, and print what \emph{is}
+attached if it fails. \\
+A warning about \texttt{max\_new\_tokens} and \texttt{max\_length} on every translation batch &
+Used only \texttt{max\_length=256} and pinned the translation model's generation settings. \\
+\texttt{NameError: model is not defined} (the loading cell had crashed silently) &
+Left 1.5~GB free per GPU for working memory, allowed overflow into CPU RAM (\texttt{CPU\_OFFLOAD\_GIB}), and gave a
+clear error message. Afterwards the model loaded in 268 seconds. \\
+The adapter's weight names did not match the model (\texttt{model.layers.} vs.\
+\texttt{model.language\_model.layers.}) & Renamed the keys while loading, and kept only the real LoRA weights. \\
+The extra LoRA cell ``did nothing'' & It only runs when \texttt{DO\_TRAIN = True}; explained how to enable it and
+how to reuse a saved adapter in a later session. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{Calibration and ensembling (first versions)}
+\begin{itemize}
+\item \textbf{Letter-bias calibration.} Models often prefer some letters (e.g.\ always a bit more ``A''). We
+measured the average log-probability of each letter over validation questions and subtracted it. On the JEV run
+this raised validation accuracy from 0.5467 to 0.5667.
+\item \textbf{Ensembling.} We wrote an export cell for your teammate's Gemma notebook
+(\texttt{gemma4\_export\_cell.ipynb}) that saves Gemma's probabilities for the test set and for the \emph{same} 300
+validation questions, so a merge cell could choose blending weights on shared rows.
+\end{itemize}
+
+\subsection{Result and lesson}
+JEV with LoRA scored \textbf{0.6018} on the public leaderboard, against \textbf{0.8009} for your teammate's
+Gemma~4~26B-A4B. Our explanation: JEV's adapter and decision head were trained for English text decisions with its
+own prompt format; on Bangla news photos it was the wrong specialist. \emph{Lesson: a strong general model asked in
+the right way beat a specialised model used outside its specialty.}
+
+%=====================================================================
+\section{Your teammate's Gemma 4 notebooks}
+
+\subsection{Gemma 4 26B-A4B (0.8009 on the leaderboard)}
+``26B-A4B'' means 26 billion parameters in total but only about 4 billion \emph{active} for each token. This is a
+\textbf{mixture-of-experts} (MoE) design: the model contains many smaller ``expert'' sub-networks and a router picks
+a few of them per token. You get much of the knowledge of a big model at the speed of a small one. The notebook
+asked the question in Bangla with a careful system prompt, read the letter logits, and used 4-bit weights. That
+simple, clean recipe is what reached 0.80.
+
+\subsection{Gemma 4 31B: the ``V1'' notebook}
+The 31B model is \emph{dense}: all 31 billion parameters work on every token. It is slower (about 4.5~s per question
+on two T4s) but stronger. On the same 100 validation questions:
+
+\begin{center}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Model} & \textbf{Accuracy} & \textbf{Macro-F1} & \textbf{Speed} \\
+\midrule
+Gemma 4 31B (V1) & 0.86 & 0.853 & 4.5 s/image \\
+Gemma 4 26B-A4B & 0.83 & 0.827 & faster \\
+Qwen3.8-27B & 0.74 & 0.737 & -- \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{warnbox}[Careful: 100 questions is not enough to rank 0.86 vs 0.83]
+With 100 questions the uncertainty of an accuracy around 0.85 is about $\pm 7$ percentage points
+(Section~\ref{sec:stats}). The 31B is \emph{probably} better, but these numbers alone do not prove it. This is one
+reason the new notebook uses 300--600 questions.
+\end{warnbox}
+
+\subsection{What we found wrong with V1}
+\begin{enumerate}
+\item It installs packages and downloads the model from the Internet: not allowed in an offline submission.
+\item \texttt{one\_shot\_idx = 0} looks like ``use training row 0 as an example'', but the code only \emph{excludes}
+      row 0 from validation; no example is ever shown to the model.
+\item \texttt{tta\_shifts = 1} means option-order averaging is effectively switched off.
+\item Only 100 validation questions (too noisy, see above).
+\item The letter token ids are taken with \texttt{[-1]} (``last piece'') without checking that each letter is a single
+      token; if it were not, the code would silently score the wrong token.
+\item One cell runs out of GPU memory when converting weights to fp16.
+\item Images are not rotated according to their EXIF orientation tag, so some phone photos reach the model sideways.
+\item One question at a time, 4.5~s each.
+\item Macro-F1 is reported next to accuracy as if both mattered; the leaderboard uses accuracy only.
+\end{enumerate}
+V1's code for mapping shifted options back to the original order (\texttt{np.roll}) is \textbf{correct}; our
+notebook tests that its own version gives identical results.
+
+%=====================================================================
+\section{The validation notebook, part by part}\label{sec:nb}
+
+\textbf{Notebook:} \texttt{validation\_experiments.ipynb}. Its job is not to make the submission; it is to
+\emph{measure}, honestly, which tricks improve Gemma~4~31B, and to write the winning recipe to
+\texttt{final\_config.json} for the submission notebook.
+
+\begin{center}
+\begin{tikzpicture}[node distance=6mm and 8mm, every node/.style={font=\small},
+  box/.style={draw, rounded corners, align=center, minimum height=9mm, fill=#1!8}, box/.default=idea,
+  >={Stealth}]
+\node[box] (data) {Data + splits\\(train / val / holdout)};
+\node[box, right=of data] (engine) {Scoring engine\\(31B on GPU)};
+\node[box=good, right=of engine] (cache) {Score cache\\(\texttt{exp\_cache/*.jsonl})};
+\node[box, below=of cache] (cpu) {CPU analyses\\calibration, Optuna,\\meta-models};
+\node[box, left=of cpu] (table) {Results table\\+ significance};
+\node[box=warn, left=of table] (final) {Holdout check\\$\rightarrow$ \texttt{final\_config.json}};
+\draw[->] (data) -- (engine); \draw[->] (engine) -- (cache); \draw[->] (cache) -- (cpu);
+\draw[->] (cpu) -- (table); \draw[->] (table) -- (final);
+\end{tikzpicture}
+\end{center}
+
+\subsection{Switches (\texttt{RUN\_*}) and settings}
+The first code cell is a control panel. Each experiment has an on/off switch, e.g.\ \texttt{RUN\_FEWSHOT = False}.
+Cheap experiments are on by default; expensive ones are off until Session~2. Other settings choose the validation
+size (\texttt{VALIDATION\_MODE = "medium"} = 300 questions), the GPU memory limits, the batch size, and the grids of
+variants to try.
+
+\subsection{Strictly offline}
+The notebook sets \texttt{HF\_HUB\_OFFLINE=1} and \texttt{TRANSFORMERS\_OFFLINE=1}, loads every file with
+\texttt{local\_files\_only=True}, and finds the model under \texttt{/kaggle/input} by looking for a
+\texttt{config.json} whose model type is \texttt{gemma4}. If Kaggle's pre-installed libraries are too old, you attach
+a dataset of ``wheel'' files (pre-downloaded Python packages) and set \texttt{WHEELS\_DIR}; \texttt{pip} then installs
+from that folder with \texttt{--no-index}, i.e.\ without touching the internet.
+
+\subsection{Data checks and dataset analysis}
+Before using any GPU time the notebook checks the data is sane: no duplicate ids, every question has five options,
+every image file exists, every answer is A--E. It then describes the dataset:
+\begin{itemize}
+\item \textbf{Answer distribution}: how often each letter is correct (if one letter were much more common, a model
+      could cheat by preferring it).
+\item \textbf{Question types}, using simple Bangla keyword patterns: reading text in the image (OCR), counting, colour,
+      position (left/right), identifying species/fruit/flowers, locations, events/festivals, general knowledge,
+      people, actions. Later every experiment reports accuracy \emph{per type}, so you can see, for example, that
+      counting questions are the weak spot.
+\item \textbf{Near-duplicate images}, found with a \emph{perceptual hash} (dHash): the image is shrunk to $9\times 8$
+      grey pixels and turned into 64 bits saying ``is this pixel brighter than its right neighbour?''. Two photos whose
+      bit-strings differ in only a few positions are near-copies. These groups are used to prevent leakage.
+\item Image sizes and aspect ratios, repeated question texts, and whether test questions repeat training questions.
+\end{itemize}
+
+\subsection{Text-only baselines: how much can be guessed without the image?}
+Three trivial ``models'' that never look at the picture: always the most common letter; always the longest option;
+and a small classifier (TF-IDF character n-grams + logistic regression, explained in the glossary) trained on the
+question and options. If the text-only classifier scored far above 0.20, the dataset would contain text clues and we
+would need to be careful. It is measured with 5-fold cross-validation on the support pool only.
+
+\subsection{The validation splits}\label{sec:splits}
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l r L@{}}
+\toprule
+\textbf{Split} & \textbf{Size} & \textbf{Role} \\
+\midrule
+V100 (``quick'') & 100 & Exactly V1's validation questions (same random seed 42, row 0 excluded). Used to check we
+reproduce 0.86 and to \emph{screen} many variants cheaply. \\
+V300 (``medium'') & 300 & V100 + V1's own extra 200. The default \textbf{tuning} split where choices are made. \\
+V600 (``large'') & 600 & V300 + 300 more, for more precise comparisons if time allows. \\
+Holdout & 300 & Never used for any choice. Only opened in Session~3 to confirm the final recipe. \\
+Support pool & $\approx$2,076 & Everything else. The \emph{only} source of few-shot examples, letter frequencies and
+text baselines. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+Every configuration is evaluated on \emph{exactly the same questions}, so differences between configurations are
+fair comparisons, and the larger splits contain the smaller ones.
+
+\subsection{Statistics: confidence intervals and paired tests}\label{sec:stats}
+\textbf{Confidence interval.} If accuracy is $a$ on $n$ questions, its standard error is roughly
+$\sqrt{a(1-a)/n}$. For $a=0.86$: $n=100$ gives $\pm 6.8$ points (95\%), $n=300$ gives $\pm 3.9$ points. The notebook
+computes this by \textbf{bootstrapping}: it resamples the questions with replacement 2,000 times and looks at the
+spread of the accuracies.
+
+\textbf{Paired comparison.} When comparing two configurations on the same questions, most questions are answered
+correctly by both; only the questions where they \emph{disagree} carry information. If configuration B fixes 12
+questions that A got wrong (\emph{wins}) and breaks 3 that A got right (\emph{losses}), the \textbf{McNemar test} asks:
+``if B were no better than A, how likely is a 12--3 split or more extreme?'' Here the answer is $p\approx 0.035$,
+so the gain is probably real. With 8 wins and 5 losses, $p\approx 0.58$: probably noise. The results table shows
+\texttt{delta}, its interval, \texttt{wins}, \texttt{losses} and \texttt{mcnemar\_p} for every experiment.
+
+\textbf{Other metrics} (diagnostics only): macro-F1, per-letter precision and recall, the confusion matrix (which
+letter was predicted when the truth was another), accuracy by confidence level, accuracy by question type, seconds
+per image, estimated hours for the 3,947 test questions, and peak GPU memory.
+
+\subsection{Loading the model and the T4 fixes}
+The 4-bit model is loaded across both GPUs with V1's memory caps (12.5~GB and 13.5~GB). Then
+\texttt{fix\_for\_t4()} merges V1's two repair cells into one:
+(a) some layers were wrongly wrapped as 4-bit even though their weights are not quantized; they become normal layers;
+(b) the real 4-bit layers are told to compute in fp16;
+(c) remaining bf16 weights are converted to fp16, very large ones via CPU memory so the GPU does not overflow.
+Finally the notebook \emph{asserts} that A, B, C, D, E are each exactly one distinct token.
+
+\subsection{The scoring engine and its cache}
+Every model call is described by a small recipe: which question, which prompt wording, which option order, which
+image resolution, image view, few-shot examples, scoring mode, image on/off, thinking on/off. The recipe is turned into
+a unique key, and the five letter logits are saved under that key in a file in \texttt{/kaggle/working/exp\_cache/}.
+\begin{itemize}
+\item If the same recipe is needed again (in another experiment, or after a crash), it is read from the file instead
+      of recomputed.
+\item If you attach a previous session's output as an input, its cache is loaded too. That is why Session~2 re-runs
+      Session~1's experiments for free.
+\item If the GPU runs out of memory, the engine retries with one question at a time, and as a last resort skips and
+      logs that question instead of crashing a 6-hour run.
+\item Questions are processed in small batches (\texttt{BATCH\_SIZE = 2}). Batches are padded on the left; we checked
+      that this gives the same logits as one-at-a-time (difference $\approx 2\times 10^{-6}$).
+\end{itemize}
+
+\subsection{Self-tests}
+Before spending GPU time, a test cell checks the logic that would silently ruin results if wrong:
+option-order mapping (including that it reproduces V1's \texttt{np.roll}), that every aggregation method recovers a
+known answer, that cache keys change whenever the prompt changes, that the splits are reproducible and disjoint,
+that few-shot examples come only from the support pool and are never near-duplicate images of the question, that the
+examples really appear in the prompt with their answers, and that the no-image prompt really has no image.
+
+\subsection{Section 3: reproducing the V1 baseline}
+First the notebook runs V1's exact recipe on V100 (expected about 0.86) and on the 300-question tuning split. Every
+later experiment is compared with this number. If the reproduction is far from 0.86, stop and investigate before
+trusting anything else.
+
+\subsection{Token and prompt checks}
+The notebook prints the end of the prompt (it must end with the closed ``thinking'' block
+\texttt{<|channel>thought\textbackslash n<channel|>} so that the very next token is the answer letter), counts the
+image tokens, and on 20 questions compares letter-logit scoring with actually letting the model generate an answer.
+It also reports how much probability the model puts on the five letters together: close to 1 means the model really
+is answering with a letter at that position.
+
+\subsection{Section 5a: prompt wording (11 variants)}
+The words around the question influence the answer. We test V1's original prompt plus ten alternatives: a very short
+prompt; a detailed expert prompt; bilingual (English + Bangla instructions); English instructions only; ``base your
+answer on visible evidence''; ``read every piece of text in the image''; ``count objects and note positions'';
+``eliminate wrong options first''; ``do not guess''; and a structured layout with labelled sections.
+
+\begin{keybox}[Screen, then promote]
+Trying 11 prompts on 300 questions would cost $11\times300\times4.5$~s $\approx$ 4 hours. Instead, all variants are
+\emph{screened} on V100 (100 questions), and only the best two are \emph{promoted} to the 300-question split. A
+change is adopted only if it beats the \emph{current best} recipe by at least half a point
+(\texttt{PROMOTE\_MIN\_GAIN}). The same screen-and-promote pattern is used for resolution, image views and few-shot.
+\end{keybox}
+
+\subsection{Section 6a: how the answer is read}
+Three ways to read the same model output: the bare letter token (\texttt{A}), the space-letter token
+(\texttt{\textvisiblespace A}), and their combination. A fourth adds the words ``Answer:'' (in Bangla) at the start
+of the model's reply (a \emph{prefill}), after which the answer token is the space-letter form.
+
+\subsection{Section 6b: option-order test-time augmentation and position bias}\label{sec:tta}
+\textbf{Position bias.} Language models have favourite positions: they may pick ``A'' a little more often just because
+it comes first. \textbf{Test-time augmentation (TTA)} asks the same question several times with the options in a
+different order and averages the answers.
+
+\begin{idea}[Example with cyclic shifts]
+Original options: A) cat, B) dog, C) cow, D) hen, E) fox. Shift by 1: A) dog, B) cow, C) hen, D) fox, E) cat.
+If the model answers ``A'' in the shifted version, it means \emph{dog}, i.e.\ original option B. The notebook maps
+every answer back to the original option before averaging. With all 5 shifts, every option appears once in every
+position, so a pure position preference cancels out.
+\end{idea}
+
+The notebook tries 1, 2, 3 and 5 orders (and optionally random orders), and six ways of combining them:
+average log-probability, average probability, average logit, \emph{Borda} (average rank), majority vote, and a
+confidence-weighted average. It also prints how strongly the model prefers each displayed position (bias of the
+\emph{model}) separately from how often each letter is correct in the data (a property of the \emph{dataset}), so the
+two are never confused.
+
+\subsubsection*{Making five orders affordable: shared-prefix KV cache}\label{sec:prefix}
+The image and the question come \emph{before} the options in the prompt, and they make up about 90\% of the tokens.
+They are identical for all five orders. So the notebook computes that shared beginning once, keeps its KV cache, and
+for each order only processes the short remaining part (the options and the instruction). We verified on a small
+Gemma~4 model that this gives exactly the same logits; on the real model the notebook re-checks it automatically at
+start-up and turns the trick off if the logits differ beyond normal fp16 rounding.
+
+\subsection{Section 6c: subtracting the language prior (no-image pass)}
+Sometimes a model chooses an option because it sounds plausible, not because of the picture. We ask the same question
+\emph{without the image}; options the model likes even without seeing anything are ``text prior'' favourites. The
+score $\log p(\text{option}\mid\text{image}) - \lambda \log p(\text{option}\mid\text{no image})$ (a
+\emph{contrastive} or PMI-style score) rewards options that the image specifically supports. The no-image pass is
+cheap because it has no image tokens. The weight $\lambda$ is only tuned inside cross-validation.
+
+\subsection{Section 7a: image resolution and image loading}
+\texttt{max\_soft\_tokens} 280 (faster, less detail) and 1120 (slower, more detail, maybe better for reading small
+Bangla text) are compared with 560. Separately, ``EXIF-correct'' image loading (rotating phone photos upright and
+putting transparent images on a white background) is compared with V1's plain loading.
+
+\subsection{Section 7b: image crops and tiles}
+Two other ways of showing the picture: a centre crop (zoom into the middle 70\%), and the full image \emph{plus}
+four overlapping quarter tiles, each labelled (``top-left part'', \ldots), so small details get more pixels. Views can
+also be averaged with the full image (\emph{visual TTA}).
+
+\subsection{Section 5b: few-shot examples (in-context learning)}
+\textbf{In-context learning}: before the real question, the prompt shows one to three solved examples (image,
+question, options, correct letter) from the support pool. No weights change; the model just sees what is expected.
+How the examples are chosen matters, so six strategies are tested:
+\begin{itemize}
+\item \textbf{fixed}: the same examples for every question;
+\item \textbf{random}: different random examples per question;
+\item \textbf{balanced}: examples with different correct letters (so the model does not learn ``the answer is always
+      C'');
+\item \textbf{question similarity}: the most similar questions by TF-IDF character n-grams;
+\item \textbf{image similarity}: the most similar pictures, measured with Gemma's own image encoder (each picture
+      becomes a vector; similar pictures have vectors pointing the same way);
+\item \textbf{combined}: an equal mix of both similarities.
+\end{itemize}
+The example's answer can be just the letter or the letter plus the option text. Leakage protection: examples come only
+from the support pool, never from any validation or holdout question, and never a near-duplicate of the question's
+picture. An audit counts violations (it must print 0).
+
+\subsection{Section 6d: option-text likelihood}
+A different way to score: instead of reading the letter, ask the model to copy out the correct option, and measure how
+likely the model finds each option's actual words (``teacher forcing''). We report the total and the per-token
+average (long options naturally get lower totals) and a simple combination with the letter score. It costs five short
+continuations per question, again sharing the prefix.
+
+\subsection{Section 7c: OCR (reading text in images)}
+Many questions are about text in the photo (banners, signs, placards). If the free OCR program
+\texttt{tesseract} with Bangla data is attached, its transcription is added to the prompt; otherwise Gemma itself is
+asked to transcribe the text first. Compared on OCR-type questions only.
+
+\subsection{Section 5c: thinking mode}
+Gemma~4 can ``think'' (write hidden reasoning) before answering. We let it think for at most a fixed number of tokens,
+close the thought, then read the letter logits as usual. It is 10--50 times slower, so it is only a small diagnostic
+on 30 questions. The thought-closing details come from Gemma's chat template and are marked \textbf{unverified} on the
+real 31B model.
+
+\subsection{Section 8a: calibration}
+A model is \emph{calibrated} if, among answers it gives with 80\% confidence, about 80\% are right.
+\begin{itemize}
+\item \textbf{Temperature scaling} divides all logits by one number $T$; $T>1$ means the model was over-confident.
+\item \textbf{Isotonic regression} learns any increasing mapping from confidence to probability of being correct.
+\item \textbf{ECE} (expected calibration error) measures the gap between confidence and accuracy.
+\end{itemize}
+\begin{warnbox}[Important insight: why calibration alone does not raise accuracy]
+Dividing every option's logit by the same $T$, or applying the same increasing function to every option, never
+changes \emph{which} option is largest. So these ``monotonic'' calibrations improve confidence estimates but not
+accuracy. Accuracy only changes if the correction treats options differently (e.g.\ a per-position bias) or combines
+several pieces of evidence (the meta-models below).
+\end{warnbox}
+
+\subsection{Section 8b: Optuna tuning of post-processing (on cached scores)}
+\textbf{Optuna} is a library that searches for good settings automatically. Its default method, \textbf{TPE}
+(Tree-structured Parzen Estimator), looks at which settings did well so far and proposes new ones near them, which is
+smarter than trying random combinations. Here it tunes, on the CPU and in seconds: the temperature, the aggregation
+method, a correction for each displayed position, how much to trust the letter frequencies of the support pool, and
+the no-image weight $\lambda$.
+
+\begin{keybox}[Nested cross-validation: an honest score for a tuned method]
+If you tune on 300 questions and report the accuracy on the same 300, the number is optimistic. Instead the 300
+questions are split into 5 folds; Optuna tunes on 4 folds and the result is measured on the 5th, rotating through all
+five (\textbf{out-of-fold} predictions). Folds are grouped by near-duplicate image clusters and balanced by answer
+letter (\emph{StratifiedGroupKFold}). The reported accuracy is therefore an honest estimate; the final settings are
+then refitted on all 300 questions and judged only on the holdout.
+\end{keybox}
+
+\subsection{Section 9a: meta-models with monotonic constraints}
+A \textbf{meta-model} is a small second model that takes the big model's outputs as \emph{features} and makes the final
+decision. For every (question, option) pair we compute features such as: average and minimum log-probability over the
+option orders, the share of orders that voted for it, its margin over the best other option, its no-image-corrected
+score, its rank, the entropy (uncertainty) of the question, the option's length, its position, the letter prior, and
+the question type. The meta-model predicts ``is this option correct?'' and we pick the option with the highest
+prediction.
+
+Models compared: logistic regression; \textbf{LightGBM} (gradient-boosted decision trees: many small trees, each
+correcting the previous ones' mistakes) with and without monotonic constraints; and XGBoost with monotonic
+constraints.
+
+\textbf{Monotonic constraints} tell a tree model: ``if this option's model score goes up and nothing else changes,
+your prediction for it must not go down''. This is common sense (more evidence for an option should never make it
+less likely) and it stops the meta-model from learning strange, noisy rules from only 300 questions. Score features
+get $+1$ (increasing), rank gets $-1$ (rank 0 is best), and context features (length, letter, type) are left free.
+Everything is evaluated with the same nested cross-validation, with a small inner Optuna search for each model's
+regularisation.
+
+\subsection{Section 9b: ensembles (analysis only)}
+If other models' validation probabilities are attached (for the same validation questions), the notebook reports how
+often the models agree, how correlated their mistakes are, the ``oracle'' accuracy (correct if \emph{either} model is
+right, an upper bound), and simple blends. As you asked, this is analysis only: the 31B is not blended with the
+26B in the final recipe.
+
+\subsection{Section 8c: Optuna over expensive settings (optional)}
+Optuna can also search over settings that need the GPU: prompt, resolution, number of option orders, number of
+few-shot examples and their strategy. Each trial is evaluated on V100 in chunks of 25 questions; \textbf{pruning}
+stops a trial early if it is clearly worse than earlier trials after a few chunks. Trials are saved to a small
+database so the search resumes after a restart, and configurations too slow for the test set are penalised.
+
+\subsection{Section 10: the combined recipe and the results table}
+The notebook combines the adopted improvements (best prompt, resolution, image loading, view, few-shot setting and the
+number of option orders that fits the time budget of 10.5 hours for the test set), evaluates it on the tuning split,
+and adds the Optuna post-processing (nested). It then prints and saves \texttt{results\_table.csv}, one row per
+experiment, plus detailed diagnostics for the baseline and the combined recipe.
+
+\subsection{Section 11: holdout confirmation and \texttt{final\_config.json}}
+Finally, V1's baseline and the combined recipe are run on the 300 holdout questions, which nothing has been tuned on.
+This is the closest thing to a test-set score you can get before submitting. The recipe, the post-processing settings
+and an automatic summary (best accuracy, best within the time budget, changes to discard, statistically significant
+gains) are written to \texttt{final\_config.json}.
+
+\subsection{How the notebook was tested without the real model}
+The real 31B needs Kaggle's GPUs, so we built a mock: a tiny Gemma~4 with the real tokenizer and chat template but
+random weights (a few megabytes), plus a fake competition folder with 160 training questions. The whole notebook,
+with every switch on, ran end to end on a CPU. Because the tiny model is random, its accuracies mean nothing; what this
+proves is that the code runs, the mappings are correct, the cache resumes (a second run made zero new model calls and
+took 20 seconds), batching equals one-at-a-time, the shared-prefix trick is exact, and both option-text code paths
+agree exactly. What is still \textbf{unverified} on the real 31B: the exact speed of everything, thinking-mode
+delimiters, OCR quality, tiles, and image-similarity timing.
+
+%=====================================================================
+\section{The three sessions in detail}\label{sec:sessions}
+
+\textbf{Assumptions.} About 4.5~s per normal prompt (V1's measurement); shorter prompts are faster and longer ones
+slower in proportion to their token count; screens on 100 questions, tuning on 300. With the shared-prefix trick, 4
+extra option orders are estimated at 1.5--2$\times$ the cost of one prompt rather than 5$\times$.
+
+\subsection*{Session 1 (default switches)}
+\begin{longtable}{@{}p{8.6cm} p{3.6cm} r@{}}
+\toprule
+\textbf{Step} & \textbf{New prompts} & \textbf{Estimate} \\
+\midrule
+\endhead
+Load model + T4 fixes & -- & 5--10 min \\
+Data checks, image hashes (6,923 images), analysis, text baselines (CPU) & -- & 5--10 min \\
+V1 baseline: V100 and the 300-question split & 300 & 20--25 min \\
+Token / generation checks & 20 (+ short generations) & 2--3 min \\
+Prompt screen: 10 variants $\times$ 100 & 1,000 & $\approx$75 min \\
+Promote best 2 prompts to 300 & 400 & $\approx$30 min \\
+Prefill scoring mode on 300 & 300 & $\approx$22 min \\
+5 option orders on 300 (shared prefix) & 4 per question & 35--45 min \\
+\quad (if the prefix check fails: full prompts) & 1,200 & ($\approx$90 min) \\
+No-image pass on 300 & 300 (short) & 5--10 min \\
+Resolution 280 and 1120: screen + promote & 600 & $\approx$55 min \\
+EXIF image loading: screen + promote & 300 & $\approx$22 min \\
+Calibration, Optuna, meta-models (CPU) & -- & 10--20 min \\
+Combined recipe (free if nothing changed after the option-order step; otherwise new) & 0 -- 1,500 & 0--60 min \\
+\midrule
+\textbf{Total} & & \textbf{4.5 -- 7 h} \\
+\bottomrule
+\end{longtable}
+Then press \textbf{Save Version} so \texttt{/kaggle/working} (with the cache) is kept.
+
+\subsection*{Session 2 (attach Session 1's output; turn on few-shot, image views, option text)}
+\begin{longtable}{@{}p{8.6cm} p{3.6cm} r@{}}
+\toprule
+\textbf{Step} & \textbf{New prompts} & \textbf{Estimate} \\
+\midrule
+\endhead
+Load model; re-run Session 1 from cache (CPU parts only) & 0 & 20--30 min \\
+Image embeddings for $\approx$2,700 pictures (vision part only, 70 tokens) & -- & 15--25 min \\
+Few-shot screen: 6 one-shot strategies, 2-shot, 3-shot on 100 (1 example $\approx$ 2$\times$ the tokens) & 800 & $\approx$2.5 h \\
+Promote best 2 few-shot settings to 300, plus ``letter + text'' answers & $\approx$700 & $\approx$2 h \\
+Centre crop and tiles: screen + promote & 600 & $\approx$75 min \\
+Option-text likelihood on 100 & 100 $\times$ 5 short & 10--15 min \\
+Combined recipe with the new settings (e.g.\ few-shot $\times$ 5 orders) & up to 1,500 & up to 60 min \\
+\midrule
+\textbf{Total} & & \textbf{6 -- 8.5 h} \\
+\quad optional: thinking mode on 30 questions & 30 generations & +30--45 min \\
+\quad optional: OCR on 60 questions & 60 generations + 120 & +30--45 min \\
+\bottomrule
+\end{longtable}
+If Session~2 looks too long, shorten \texttt{FEWSHOT\_GRID} (e.g.\ keep only one-shot ``question similarity'' and
+``combined''), which saves about 2 hours.
+
+\subsection*{Session 3 (holdout confirmation)}
+\begin{longtable}{@{}p{8.6cm} p{3.6cm} r@{}}
+\toprule
+\textbf{Step} & \textbf{New prompts} & \textbf{Estimate} \\
+\midrule
+\endhead
+Load model, re-run everything from cache & 0 & 25--35 min \\
+V1 baseline on the 300 holdout questions & 300 & $\approx$22 min \\
+Combined recipe on the holdout (e.g.\ 5 orders, maybe few-shot) & 300 $\times$ recipe & 35--65 min \\
+No-image pass on the holdout (if $\lambda$ is used) & 300 (short) & $\approx$5 min \\
+\midrule
+\textbf{Total} & & \textbf{1.5 -- 2 h} \\
+\bottomrule
+\end{longtable}
+
+\subsection*{After that: the real submission}
+The test set has 3,947 questions. At V1's speed, one prompt per question takes $3947\times4.5\text{ s}\approx 4.9$
+hours; with 5 option orders through the shared prefix, roughly 8--10 hours. The notebook refuses to recommend any
+recipe estimated above \texttt{TEST\_TIME\_BUDGET\_H = 10.5} hours. If the chosen recipe is close to the limit, the
+test set can be split into two sessions (``shards'') and merged.
+
+\subsection*{How to make everything faster}
+\begin{itemize}
+\item Keep \texttt{VALIDATION\_MODE = "medium"}; only use ``large'' (600) to settle a close call.
+\item Trim the grids: fewer prompt variants (\texttt{PROMPT\_VARIANTS}), fewer few-shot strategies, one resolution.
+\item Raise \texttt{BATCH\_SIZE} to 3--4 if GPU memory allows (watch the reported peak memory).
+\item Never delete \texttt{exp\_cache}: everything already computed is free forever.
+\end{itemize}
+
+%=====================================================================
+\section{Reading the results: a checklist}
+\begin{enumerate}
+\item Is \texttt{E00\_v1\_repro\_V100} close to 0.86? If not, something differs from V1; fix it first.
+\item In \texttt{results\_table.csv}, look at \texttt{delta}, \texttt{delta\_ci}, \texttt{wins}/\texttt{losses} and
+      \texttt{mcnemar\_p}, not just \texttt{acc}.
+\item Ignore rows whose name contains \texttt{screen}: those are for ranking, not for estimating the score.
+\item Rows marked as fitted (Optuna post-processing, meta-models) are already honest out-of-fold estimates.
+\item Look at \texttt{test\_hours}: a gain that does not fit the time budget is useless.
+\item Trust the holdout (Section~11) over everything else. If the combined recipe does not beat V1 there, submit the
+      simplest recipe that did.
+\end{enumerate}
+
+%=====================================================================
+\section{Glossary}
+\begin{longtable}{@{}p{3.6cm} p{12.2cm}@{}}
+\toprule
+\textbf{Term} & \textbf{Meaning} \\
+\midrule
+\endhead
+Accuracy & Fraction of questions answered correctly. The competition metric. \\
+Adapter (LoRA) & Small trainable matrices added to a frozen model; cheap fine-tuning. \\
+Aggregation & Combining several predictions for the same question (average, vote, \ldots). \\
+Bootstrap & Estimating uncertainty by resampling the data with replacement many times. \\
+Calibration & Making a model's confidence match how often it is right. \\
+Chat template & The model-specific format that marks system, user and model turns in a prompt. \\
+Confusion matrix & Table of true letter vs.\ predicted letter. \\
+Cross-validation & Splitting data into folds; train on some, evaluate on the rest, rotate. \\
+dHash & A 64-bit fingerprint of an image used to find near-duplicates. \\
+Embedding & A vector representing an image or text; similar things have similar vectors. \\
+Ensemble & Combining several models' predictions. \\
+EXIF & Metadata in photos, including how the camera was rotated. \\
+F1 / macro-F1 & Balance of precision and recall per class, averaged over classes. A diagnostic here. \\
+Few-shot / in-context learning & Showing solved examples inside the prompt; no training. \\
+Fine-tuning & Continuing to train a model on your own data. \\
+fp16 / bf16 & 16-bit number formats; T4 GPUs support fp16 but not bf16. \\
+Holdout & Data kept aside and used only once, for the final check. \\
+Inference & Using a trained model to make predictions. \\
+Isotonic regression & Fitting the best increasing function to data. \\
+KV cache & Saved intermediate results of a prompt that let shared beginnings be reused. \\
+Leakage & Answer information reaching the model or the choices; makes validation over-optimistic. \\
+LightGBM / XGBoost & Fast libraries for gradient-boosted decision trees. \\
+Logistic regression & A simple linear model that outputs a probability. \\
+Logit & Raw model score before softmax. \\
+McNemar test & Significance test for two classifiers evaluated on the same questions. \\
+Meta-model & A second, small model that decides using the big model's outputs as features. \\
+Mixture of experts (MoE) & Architecture where only some sub-networks (experts) run per token. \\
+Monotonic constraint & Forcing a model's prediction to only increase (or decrease) with a feature. \\
+Optuna / TPE & Library and algorithm for automatic hyper-parameter search. \\
+Out-of-fold (OOF) & Predictions for each fold made by a model that never saw that fold. \\
+Overfitting & Doing well on the data used for choices but worse on new data. \\
+Parameters / weights & The adjustable numbers inside a model. \\
+PMI / contrastive scoring & Scoring an option by how much the image raises its probability. \\
+Pruning (Optuna) & Stopping a bad trial early to save time. \\
+Quantization & Storing weights with fewer bits (here 4) to save memory. \\
+Softmax & Function turning logits into probabilities that sum to 1. \\
+Soft tokens & Image patches turned into tokens for the language model. \\
+TF-IDF & Text representation that weights character or word pieces by how distinctive they are. \\
+Token / tokenizer & Text chunk the model reads, and the program that splits text into them. \\
+Transformer & The neural-network architecture behind modern language and vision-language models. \\
+TTA & Test-time augmentation: predicting on several variants of the input and averaging. \\
+Validation set & Labelled data hidden from training and used to measure accuracy. \\
+VLM & Vision-language model: a language model that can also read images. \\
+\bottomrule
+\end{longtable}
+
+%=====================================================================
+\section{Files and citations}
+\begin{itemize}
+\item Repository: \url{https://github.com/Lebu-2k/RUET-DATATHON-2027-Preli}
+\item \texttt{validation\_experiments.ipynb}: the experimental validation notebook described in Section~\ref{sec:nb}.
+\item \texttt{jev\_prep\_upload.ipynb}, \texttt{jev27b\_bangla\_vqa.ipynb}, \texttt{gemma4\_export\_cell.ipynb},
+      \texttt{bangla\_vqa\_lora.ipynb}: the earlier notebooks.
+\end{itemize}
+Models used or cited: Gemma~4 31B and 26B-A4B (Google, Gemma licence; 4-bit versions by Unsloth);
+JEV-27B-VL (AutoTrust-Labs, Apache-2.0, built on Qwen3.8-27B); NLLB-200 distilled 1.3B (Meta, CC-BY-NC-4.0);
+Qwen3.5-4B (Alibaba Qwen). Libraries: PyTorch, Hugging Face Transformers, Accelerate, bitsandbytes, scikit-learn,
+Optuna, LightGBM, XGBoost.
+
+\end{document}
