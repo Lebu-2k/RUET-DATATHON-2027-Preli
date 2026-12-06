@@ -94,7 +94,11 @@ HOLDOUT_SIZE = 300
 N_FOLDS = 5                     # nested CV for every fitted post-processing / meta-model step
 
 # ============================ MODEL / RUNTIME ============================
-MODEL_DIR = None                # None = search /kaggle/input for a gemma4 config.json
+MODEL_SOURCE = "hf"             # "hf": download from Hugging Face at start-up (needs Internet ON in Kaggle settings)
+                                # "kaggle": use a model attached under /kaggle/input (works with Internet OFF)
+HF_MODEL_ID = "unsloth/gemma-4-31B-it-unsloth-bnb-4bit"   # same weights as V1
+HF_CACHE_DIR = "/tmp/hf"        # NOT /kaggle/working: ~20 GB would fill the output folder and be saved with it
+MODEL_DIR = None                # "kaggle" source: None = search /kaggle/input for a gemma4 config.json
 MODEL_HINT = "31b"              # prefer a directory whose path contains this (if several gemma4 models)
 WHEELS_DIR = None               # dir of .whl files (transformers, accelerate, bitsandbytes, optuna...) — offline
 MAX_MEMORY = {0: "12.5GiB", 1: "13.5GiB"}   # V1's values; per-GPU cap for weights
@@ -149,6 +153,7 @@ import gc
 import glob
 import hashlib
 import importlib
+import importlib.util
 import json
 import math
 import os
@@ -161,9 +166,20 @@ from collections import Counter, defaultdict
 from copy import deepcopy
 from pathlib import Path
 
-os.environ["HF_HUB_OFFLINE"] = "1"
-os.environ["TRANSFORMERS_OFFLINE"] = "1"
-os.environ["HF_DATASETS_OFFLINE"] = "1"
+if MODEL_SOURCE == "hf":
+    # Online mode, for experiments only: the competition submission must still run with Internet OFF.
+    os.environ["HF_HOME"] = HF_CACHE_DIR
+    for k in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
+        os.environ.pop(k, None)
+    # same packages V1 installed; must happen before transformers is imported in this kernel
+    subprocess.run([sys.executable, "-m", "pip", "install", "-qU", "transformers>=5.17.0", "accelerate",
+                    "bitsandbytes", "hf_transfer", "optuna"], check=False)
+    if importlib.util.find_spec("hf_transfer"):  # faster parallel download, only if it really installed
+        os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+else:
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    os.environ["HF_DATASETS_OFFLINE"] = "1"
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
@@ -560,7 +576,38 @@ if RUN_TEXT_BASELINES:
 from transformers import AutoModelForImageTextToText, AutoProcessor
 
 
+def download_model():
+    """Download the 4-bit model from Hugging Face once per session into HF_CACHE_DIR; returns the local folder."""
+    import shutil
+    from huggingface_hub import snapshot_download
+    Path(HF_CACHE_DIR).mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(HF_CACHE_DIR).free / 2**30
+    print(f"Free disk at {HF_CACHE_DIR}: {free:.0f} GiB (the model needs about 18 GiB)")
+    already = any(Path(HF_CACHE_DIR).rglob("model-00004-of-00004.safetensors"))
+    if free < 19 and not already:
+        raise RuntimeError(f"Only {free:.0f} GiB free at {HF_CACHE_DIR}; set HF_CACHE_DIR to a larger disk.")
+    token = None
+    try:  # optional Kaggle secret, only needed if the repository is gated for your account
+        from kaggle_secrets import UserSecretsClient
+        token = UserSecretsClient().get_secret("HF_TOKEN")
+    except Exception:
+        pass
+    t0 = time.time()
+    try:
+        path = snapshot_download(HF_MODEL_ID, token=token, cache_dir=str(Path(HF_CACHE_DIR) / "hub"),
+                                 allow_patterns=["*.json", "*.safetensors", "*.jinja", "*.model", "*.txt"])
+    except Exception as e:
+        raise RuntimeError(
+            f"Could not download {HF_MODEL_ID}: {e}\nCheck: Kaggle notebook Settings → Internet ON (needs a "
+            "phone-verified account); if the repo is gated, accept its licence on huggingface.co and add your token "
+            "as a Kaggle secret named HF_TOKEN (Add-ons → Secrets).") from e
+    print(f"Downloaded/verified in {time.time() - t0:.0f}s → {path}")
+    return Path(path)
+
+
 def find_model():
+    if MODEL_SOURCE == "hf":
+        return download_model()
     if MODEL_DIR:
         return Path(MODEL_DIR)
     cands = []
