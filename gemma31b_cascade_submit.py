@@ -35,6 +35,10 @@ MODEL_SOURCE = "hf"             # "hf": download at start (Internet ON) | "kaggl
 HF_MODEL_ID = "unsloth/gemma-4-31B-it-unsloth-bnb-4bit"
 HF_CACHE_DIR = "/tmp/hf"
 MODEL_DIR = None                # "kaggle": None = search /kaggle/input for a gemma4 config.json
+ADAPTER_DIR = None              # fine-tuned adapter folder (gemma31b_dora_train → adapter/); use it only if it beat
+                                #   the base model on the held-out questions
+ENSEMBLE = {}                   # e.g. {"probs_qwen35_4b_lora.csv": 0.4}: file name (searched under /kaggle/input) →
+                                #   weight from test2h_cascade_qwen's report; final = Gemma log-prob + w·log(prob)
 TIME_BUDGET_H = 11.0            # wall clock for the whole notebook, from the first code cell (Kaggle limit: 12 h)
 SAFETY_MIN = 15                 # stop upgrading this many minutes before the budget ends
 BASE_SHARE = 0.70               # the base pass may plan to use at most this share of the remaining time
@@ -71,7 +75,7 @@ if MODEL_SOURCE == "hf":
     for k in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
         os.environ.pop(k, None)
     subprocess.run([sys.executable, "-m", "pip", "install", "-qU", "transformers>=5.17.0", "accelerate",
-                    "bitsandbytes", "hf_transfer"], check=False)
+                    "bitsandbytes", "peft", "hf_transfer"], check=False)
     if importlib.util.find_spec("hf_transfer"):
         os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
 else:
@@ -228,6 +232,10 @@ if HAS_CUDA:
                                              "cpu": f"{CPU_OFFLOAD_GIB}GiB"})
 model = AutoModelForImageTextToText.from_pretrained(MODEL_PATH, **kw).eval()
 fix_for_t4(model)
+if ADAPTER_DIR:
+    from peft import PeftModel
+    model = PeftModel.from_pretrained(model, ADAPTER_DIR).eval()
+    print(f"Fine-tuned adapter loaded from {ADAPTER_DIR}")
 DEVICE = model.get_input_embeddings().weight.device
 LETTER_IDS = [tok.encode(c, add_special_tokens=False) for c in LETTERS]
 assert all(len(t) == 1 for t in LETTER_IDS) and len({t[0] for t in LETTER_IDS}) == 5, LETTER_IDS
@@ -295,6 +303,8 @@ for f in sorted(set(INPUT.rglob("test_scores*.jsonl")) | ({STORE_FILE} if STORE_
     for line in open(f, encoding="utf-8"):
         try:
             r = json.loads(line)
+            if bool(r.get("ft", False)) != bool(ADAPTER_DIR):  # never mix base and fine-tuned scores
+                continue
             STORE[(r["id"], r["tag"])] = np.array(r["L"])
         except (ValueError, KeyError):
             pass
@@ -323,7 +333,8 @@ def score(rows, tag):
                 torch.cuda.empty_cache()
     for r, L in results:
         STORE[(r["id"], tag)] = L
-        _out.write(json.dumps({"id": r["id"], "tag": tag, "L": [round(float(x), 4) for x in L]}) + "\n")
+        _out.write(json.dumps({"id": r["id"], "tag": tag, "ft": bool(ADAPTER_DIR),
+                               "L": [round(float(x), 4) for x in L]}) + "\n")
     _out.flush()
     return (time.time() - t0) / max(len(rows), 1)
 
@@ -363,6 +374,18 @@ for t in BASE_TIERS:
     SEC.setdefault(f"full{t}", SEC["full560"] * REL_SPEED[t])
 print("Seconds per question used for planning:", {k: round(v, 2) for k, v in SEC.items()})
 
+# %% Optional ensemble partners (per-option probabilities for every test question, e.g. Qwen3.5-9B)
+EXTRA = []
+for name, w in ENSEMBLE.items():
+    hits = sorted(INPUT.rglob(name))
+    if not hits:
+        raise FileNotFoundError(f"ENSEMBLE file {name} not found under {INPUT}")
+    t = pd.read_csv(hits[0]).set_index("id")
+    assert set(t.index) >= {r["id"] for r in test_data}, f"{name} does not cover every test id"
+    EXTRA.append((w, {i: np.log(np.clip(t.loc[i, LETTERS].to_numpy(float), 1e-9, 1)) for i in t.index}))
+    print(f"Ensemble partner {hits[0]} with weight {w}")
+
+
 # %% Base pass: every test question gets an answer, at the best image budget that fits
 def base_tag_of(rid):
     for t in BASE_TIERS:
@@ -382,6 +405,8 @@ def write_submission(final=False):
             u = log_softmax(STORE[(rid, up_tag)])
             lp = u if COMBINE == "replace" or bt is None else log_softmax((lp + u) / 2)
             s = up_tag if COMBINE == "replace" else f"{bt}+{up_tag}"
+        for w, table in EXTRA:
+            lp = log_softmax(lp + w * table[rid])
         preds.append(LETTERS[int(np.argmax(lp))])
         probs.append(np.exp(lp))
         src.append(s)
@@ -464,7 +489,8 @@ _out.close()
 summary = dict(hours=round(elapsed(), 2), test_rows=len(test_data), scored_rows=len(TEST), upgraded=n_up,
                sources=sources, predicted_letters=letters, seconds_per_question=SEC,
                mean_upgrade_sec=float(np.mean(up_secs)) if up_secs else None, model=HF_MODEL_ID if MODEL_SOURCE == "hf"
-               else str(MODEL_PATH), settings=dict(BASE_TIERS=BASE_TIERS, UPGRADE=UPGRADE, TILE_SOFT=TILE_SOFT,
+               else str(MODEL_PATH), adapter=ADAPTER_DIR, ensemble=ENSEMBLE,
+               settings=dict(BASE_TIERS=BASE_TIERS, UPGRADE=UPGRADE, TILE_SOFT=TILE_SOFT,
                                                    COMBINE=COMBINE, TIME_BUDGET_H=TIME_BUDGET_H))
 json.dump(summary, open(OUTPUT / "run_summary.json", "w"), indent=1, default=str)
 print(json.dumps(summary, indent=1, default=str))

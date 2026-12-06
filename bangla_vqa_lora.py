@@ -16,7 +16,7 @@
 # LOCAL_MODEL_DIR to run with internet off.
 
 # %%
-MODEL_ID = "Qwen/Qwen3.5-4B"      # 0.8B / 2B / 4B / 9B all work; bigger = better but slower
+MODEL_ID = "Qwen/Qwen3.5-9B"      # 0.8B / 2B / 4B / 9B all work; bigger = better but slower
 MODEL_REVISION = None             # pin a commit hash for reproducibility
 LOCAL_MODEL_DIR = None            # e.g. "/kaggle/input/qwen3.5-4b/transformers/default/1" (offline)
 WHEELS_DIR = None                 # dir with transformers/peft wheels for offline pip install
@@ -24,6 +24,8 @@ WHEELS_DIR = None                 # dir with transformers/peft wheels for offlin
 DO_TRAIN = True                   # False = zero-shot only
 TRAIN_ON_FULL = False             # False: hold out VAL_FRACTION to measure accuracy; True: train on all
 VAL_FRACTION = 0.12
+SPLIT = "eval300"                 # "eval300": hold out the pipeline's 300 eval questions (V1's 100 + 200 fresh,
+                                  #   same as test2h_cascade_qwen / gemma31b_dora_train) | "random": VAL_FRACTION
 EVAL_ZERO_SHOT = True             # score the holdout before training to see the gain
 LOAD_ADAPTER_DIR = None           # path to a saved LoRA adapter -> skips training
 
@@ -38,7 +40,7 @@ LORA_DROPOUT = 0.05
 
 MAX_IMAGE_SIDE = 640              # higher helps Bangla OCR questions, costs memory/time
 INFER_BATCH = 4
-TTA_SHIFTS = 5                    # 1..5 cyclic option rotations at test time
+TTA_SHIFTS = 1                    # 1..5 cyclic option rotations; keep equal to QWEN_SHIFTS in test2h so its weight applies
 SEED = 42
 RUN_TAG = "qwen35_4b_lora"
 ENSEMBLE_PROBS = True             # also average with any probs_*.csv found under /kaggle/input
@@ -190,6 +192,16 @@ shuffled = train_rows[:]
 rng.shuffle(shuffled)
 if TRAIN_ON_FULL:
     fit_rows, val_rows = shuffled, []
+elif SPLIT == "eval300":
+    _r = np.random.default_rng(42)
+    v100 = [train_rows[i]["id"] for i in _r.choice([i for i in range(len(train_rows)) if i != 0],
+                                                   size=min(100, len(train_rows) - 1), replace=False)]
+    rest = sorted(set(r["id"] for r in train_rows) - set(v100))
+    fresh = [str(x) for x in np.random.default_rng(2027).choice(rest, size=min(200, len(rest)), replace=False)]
+    held = v100 + fresh
+    by_id = {r["id"]: r for r in train_rows}
+    val_rows = [by_id[i] for i in held]
+    fit_rows = [r for r in shuffled if r["id"] not in set(held)]
 else:
     n_val = int(len(shuffled) * VAL_FRACTION)
     val_rows, fit_rows = shuffled[:n_val], shuffled[n_val:]
@@ -260,9 +272,14 @@ elif DO_TRAIN:
     print(f"Training done in {time.monotonic() - started:.0f}s, skipped {skipped} non-finite batches")
     model.save_pretrained(OUTPUT / f"adapter_{RUN_TAG}")
 
-if val_rows and TTA_SHIFTS > 1:
+if val_rows:
     val_lp = option_logprobs(val_rows)
     print(f"Final val acc with {TTA_SHIFTS}-view TTA:", accuracy(val_rows, val_lp))
+    # same format as test2h_cascade_qwen's eval_scores.jsonl: attach this output there to reuse these scores
+    vtag = "qwen_ft" if (DO_TRAIN or LOAD_ADAPTER_DIR) else "qwen"
+    with (OUTPUT / "eval_scores_qwen.jsonl").open("w", encoding="utf-8") as handle:
+        for r, lp in zip(val_rows, val_lp):
+            handle.write(json.dumps({"id": r["id"], "tag": vtag, "L": [round(float(x), 4) for x in lp]}) + "\n")
 
 
 # %% Predict test

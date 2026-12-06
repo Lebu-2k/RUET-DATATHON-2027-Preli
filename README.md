@@ -6,8 +6,10 @@
 | `jev27b_bangla_vqa.ipynb` | Main submission notebook (offline): NLLB Bangla→English translation, JEV-27B-VL in 4-bit with the JEV System 1 adapter + decision head, prompt-language/calibration choice on held-out train rows, optional extra LoRA, option-rotation TTA, shards, ensembling. |
 | `gemma4_export_cell.ipynb` | Cell to paste at the end of the Gemma-4-26B-A4B notebook: exports its test probs and scores the same 300 validation rows, for ensembling. |
 | `gemma31b_cascade_submit.ipynb` | **Submission notebook.** Gemma 4 31B (4-bit): every test question at the best image budget that fits the time limit (560 → 280 → 140 tokens), then full image + 4 zoomed tiles on the least-confident questions until `TIME_BUDGET_H` is used. Resumable; writes `submission.csv` as it goes. Scout evidence (V1's 100 val questions): V1 0.86, tiles 0.92, 30% lowest-confidence tiles cascade 0.92. |
+| `test2h_cascade_qwen.ipynb` | **2-hour test** on 300 held-out training questions (V1's 100 + 200 fresh): 31B at 560, 31B with tiles (least-confident first), 31B at 280, Qwen3.5-9B zero-shot, image retrieval (SigLIP2) from the other training questions. Reports accuracy per variant, the cascade curve, ensemble weights chosen by 5-fold cross-validation, and what fits in Stage 1 / Stage 2. |
+| `gemma31b_dora_train.ipynb` | Fine-tunes the 31B (4-bit) with **DoRA** (`ADAPTER="lora"` for plain QLoRA) on the training questions minus the 300 held-out ones; letter-only loss, shuffled options, time-budgeted, resumable; then compares fine-tuned vs base on the held-out 300. |
 | `validation_experiments.ipynb` | Experimental validation for the Gemma 4 31B (4-bit) setup on 2×T4, offline: exact V1 baseline reproduction, 100/300/600-row splits + untouched holdout, prompt / few-shot / option-order TTA / resolution / crop / scoring-mode ablations, calibration, nested-CV Optuna, monotone LightGBM/XGBoost meta-models, paired significance tests, `final_config.json`. Results are cached in `/kaggle/working/exp_cache` so runs resume across sessions. |
-| `bangla_vqa_lora.ipynb` | Smaller alternative: Qwen3.5-4B with LoRA fine-tuning. |
+| `bangla_vqa_lora.ipynb` | Qwen3.5 (default 9B) with optional LoRA fine-tuning; `SPLIT="eval300"` holds out the same 300 questions and writes `eval_scores_qwen.jsonl` for the 2-hour test; test probabilities go into the 31B submission via `ENSEMBLE`. |
 | `*.py` | Same notebooks as plain scripts (`# %%` cells). `python3 py2nb.py file.py` rebuilds the `.ipynb`. |
 
 ## Running the main notebook on Kaggle
@@ -18,7 +20,8 @@
 ## External models / data (to cite)
 - JEV-27B-VL — https://www.modelscope.ai/models/AutoTrust-Labs/JEV-27B-VL (Apache-2.0; Qwen3.8-27B weights + JEV adapter)
 - NLLB-200 — https://huggingface.co/facebook/nllb-200-distilled-1.3B (CC-BY-NC-4.0)
-- Qwen3.5-4B — https://huggingface.co/Qwen/Qwen3.5-4B (Apache-2.0)
+- Qwen3.5-4B / Qwen3.5-9B — https://huggingface.co/Qwen/Qwen3.5-9B (Apache-2.0)
+- SigLIP2 (image retrieval test) — https://huggingface.co/google/siglip2-base-patch16-224 (Apache-2.0)
 
 ### Validation notebook: how to run
 **Quick start (default, one session, ~3 h):** `PRESET = "scout3h"` tests 12 ideas on V1's 100 validation questions and writes `scout_summary.csv` (one verdict per idea). Re-test the PROMISING ones with `PRESET = "full"`, which uses the multi-session design below.
@@ -29,3 +32,19 @@
 4. Read `results_table.csv` (paired deltas vs the V1 baseline) and `final_config.json`.
 
 Model cited: Gemma 4 31B instruction-tuned (Google, Gemma license), 4-bit quantised by Unsloth (`unsloth/gemma-4-31B-it-unsloth-bnb-4bit`).
+
+## Improvement pipeline (fine-tuning, ensemble, retrieval)
+All steps use the same 300 held-out training questions, so their numbers are comparable. No test labels are used anywhere.
+
+| Step | Notebook | GPU time | Decides |
+|---|---|---|---|
+| 1 | `test2h_cascade_qwen` (defaults, Internet ON) | 2 h | is Qwen3.5-9B worth adding, does image retrieval help, real speeds for the runtime plan |
+| 2 | `gemma31b_dora_train` (defaults: DoRA, attention layers, r=16, 280 image tokens) | ~10–11.5 h | does the fine-tuned 31B beat the base on the 300 held-out questions (FRESH column, p < 0.1) |
+| 3 (if 2 won) | `test2h_cascade_qwen` with `GEMMA_ADAPTER_DIR` and step 1's output attached | 1–2 h | Qwen weight and cascade curve for the fine-tuned model |
+| 4 (if Qwen helps) | `bangla_vqa_lora` with `DO_TRAIN=False` (or a LoRA), `TTA_SHIFTS=1` | ~1–2 h | Qwen test probabilities `probs_*.csv` |
+| 5 | `gemma31b_cascade_submit` with `ADAPTER_DIR` / `ENSEMBLE` set from steps 2–4, `MODEL_SOURCE="kaggle"`, Internet OFF | 11 h | the submission |
+
+Findings before any GPU run (CPU, real training data): question-text retrieval does not work — 275 training questions have an exact
+text duplicate, but the duplicate's answer is among the options only 17% of the time and right only 49% of those times (different
+images). No two training images are near-duplicates. The 31B's remaining mistakes are Bangladesh-specific recognition, which is
+what fine-tuning targets.
