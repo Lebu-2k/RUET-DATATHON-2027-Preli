@@ -925,7 +925,7 @@ def run_full(batch):
 
 
 @torch.inference_mode()
-def run_prefix_group(group, span=False):
+def run_prefix_group(group, span=False, max_cut=None):
     """group: list of (key, rid, prompt, images, soft) sharing images and a long common prefix (same row, different
     option order). Runs the shared prefix once, then each suffix on a copy of the KV cache."""
     t0 = time.time()
@@ -936,6 +936,8 @@ def run_prefix_group(group, span=False):
     while lcp < m and all(int(x[lcp]) == int(ids[0][lcp]) for x in ids):
         lcp += 1
     cut = min(lcp, m - 1) - (1 if span else 0)
+    if max_cut is not None:  # e.g. options sharing their first word must not move the cut past the answer start
+        cut = min(cut, max_cut)
     e0 = encs[0]
     pre = {k: (v[:, :cut] if k in ("input_ids", "attention_mask", "mm_token_type_ids") else v) for k, v in e0.items()}
     out = model_call(**to_device(pre), use_cache=True, logits_to_keep=1)
@@ -1522,8 +1524,8 @@ def option_text_scores(rid, cfg):
     items = [(key, rid, prompt + o + "<turn|>", imgs, cfg["soft"]) for o in opts]
     t0 = time.time()
     if USE_PREFIX:
-        recs, _ = run_prefix_group(items, span=True)
         base_len = len(encode([prompt], [imgs], cfg["soft"])["input_ids"][0])
+        recs, _ = run_prefix_group(items, span=True, max_cut=base_len - 1)
         sums, means = [], []
         for (_, x, cut, lg) in recs:
             tgt = x[base_len:]                       # option tokens (+ end-of-turn)
