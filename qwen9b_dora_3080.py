@@ -303,6 +303,8 @@ def main():
     ap.add_argument("--extra_image_root", default="", help="folder that relative image paths in --extra_jsonl use")
     ap.add_argument("--leak_guard", type=int, default=1, help="drop extra questions that match competition images/questions")
     ap.add_argument("--extra_max", type=int, default=0, help="use at most this many extra questions (random subset)")
+    ap.add_argument("--extra_per_epoch", type=int, default=0,
+                    help="use this many extra questions per epoch, a different slice each epoch (0 = all, every epoch)")
     ap.add_argument("--adapter", default="", help="adapter folder to start from / to score (--mode score)")
     ap.add_argument("--score_splits", default="holdout,test", help="--mode score: which to score")
     ap.add_argument("--eval_rev", type=int, default=1, help="also score with reversed option order (2-view)")
@@ -362,10 +364,22 @@ def main():
             extra = drop_leaks(extra, train_rows + test_rows)
         if args.extra_max:
             extra = [extra[i] for i in np.random.default_rng(1).permutation(len(extra))[:args.extra_max]]
-        print(f"[data] + {len(extra)} extra training questions", flush=True)
-        fit_rows = fit_rows[:args.limit_train or None] + extra
+        extra = [extra[i] for i in np.random.default_rng(1).permutation(len(extra))]  # fixed shuffle
+        per = min(args.extra_per_epoch, len(extra)) if args.extra_per_epoch else len(extra)
+        print(f"[data] + {len(extra)} extra training questions, {per} of them per epoch"
+              + (" (a different slice each epoch)" if per < len(extra) else ""), flush=True)
     elif args.limit_train:
         fit_rows = fit_rows[:args.limit_train]
+    comp_fit = fit_rows[:args.limit_train or None]
+    n_extra = (min(args.extra_per_epoch, len(extra)) if args.extra_per_epoch else len(extra)) if extra else 0
+
+    def epoch_rows(epoch):
+        """All competition training questions + this epoch's slice of the extra questions."""
+        if not n_extra:
+            return comp_fit
+        start = (epoch * n_extra) % len(extra)
+        return comp_fit + [extra[(start + k) % len(extra)] for k in range(n_extra)]
+    fit_rows = epoch_rows(0)
     if args.limit_eval:
         hold_rows, test_rows = hold_rows[:args.limit_eval], test_rows[:args.limit_eval]
     labels = {r["id"]: r["y"] for r in train_rows}
@@ -620,6 +634,7 @@ def main():
     eps = args.label_smoothing
     for epoch in range(start_epoch, args.epochs):
         rng = np.random.default_rng(args.seed * 1000 + epoch)  # same order/permutations on resume
+        fit_rows = epoch_rows(epoch)
         order = rng.permutation(len(fit_rows))
         jobs = [(fit_rows[i], tuple(int(v) for v in rng.permutation(5))) for i in order]
         j0 = start_j if epoch == start_epoch else 0
