@@ -313,6 +313,9 @@ def main():
     ap.add_argument("--embed_on_cpu", default="auto", choices=["auto", "1", "0"],
                     help="keep the input embedding table in CPU RAM (auto: if the GPU has < 14 GB)")
     ap.add_argument("--ckpt_minutes", type=float, default=30)
+    ap.add_argument("--linear_kernel", default="pip", choices=["pip", "hub", "torch"],
+                    help="kernel for the linear-attention layers: pip (flash-linear-attention package, else PyTorch), "
+                         "hub (download from the HF hub), torch (plain PyTorch; slowest, use if the others crash)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--limit_train", type=int, default=0)
     ap.add_argument("--limit_eval", type=int, default=0)
@@ -320,6 +323,12 @@ def main():
     args = ap.parse_args()
 
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    # Qwen3.5's linear-attention layers: "pip" = the installed flash-linear-attention package (hub download off),
+    # "hub" = kernel downloaded from the Hugging Face hub, "torch" = plain PyTorch (slowest, always works)
+    if args.linear_kernel != "hub":
+        os.environ["USE_HUB_KERNELS"] = "0"
+    if args.linear_kernel == "torch":
+        sys.modules["fla"] = None  # makes `import fla` fail, so transformers uses its PyTorch version
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     import torch
     import torch.nn.functional as F
@@ -354,6 +363,15 @@ def main():
                           prefix="ext_")
         bad_shape = sum(r["y"] is None or len(r["opts"]) != 5 for r in extra)
         extra = [r for r in extra if r["y"] is not None and len(r["opts"]) == 5]
+        seen, uniq = set(), []
+        for r in extra:  # same image + question + options (in any order) = duplicate
+            k = (os.path.basename(str(r["img_path"])), r["q"], tuple(sorted(r["opts"])))
+            if k not in seen:
+                seen.add(k)
+                uniq.append(r)
+        if len(uniq) < len(extra):
+            print(f"[extra] removed {len(extra) - len(uniq)} duplicate questions", flush=True)
+        extra = uniq
         print(f"[extra] {len(extra)} usable questions in {args.extra_jsonl} ({bad_shape} skipped: not 5 options or no "
               f"recognisable answer)", flush=True)
         if extra:
@@ -386,11 +404,12 @@ def main():
     teacher = load_teacher([p for p in args.teacher_npz.split(",") if p], args.teacher_T, labels) if args.teacher_npz else {}
     kd_alpha = args.kd_alpha if teacher else 0.0
     if teacher:
-        cover = np.mean([r["id"] in teacher for r in fit_rows])
-        print(f"[teacher] soft targets cover {cover:.1%} of the training questions, weight {kd_alpha}", flush=True)
-        if cover < 0.5:
-            print("[teacher] WARNING: the teacher file(s) cover under half of the questions being trained on. A teacher "
-                  "needs predictions for the TRAINING questions (in holdout mode: folds other than the held-out one).",
+        cover = np.mean([r["id"] in teacher for r in comp_fit])
+        print(f"[teacher] soft targets cover {cover:.1%} of the competition training questions (extra questions have "
+              f"no teacher and train on their answer key), weight {kd_alpha}", flush=True)
+        if cover < 0.9:
+            print("[teacher] WARNING: the teacher file(s) miss many of the competition questions being trained on. A teacher "
+                  "needs predictions for the competition TRAINING questions (in holdout mode: folds other than the held-out one).",
                   flush=True)
     print(f"[data] mode={args.mode} | train {len(fit_rows)} | held-out fold {args.holdout_fold}: {len(hold_rows)} "
           f"| test {len(test_rows)} | epochs {args.epochs}", flush=True)
