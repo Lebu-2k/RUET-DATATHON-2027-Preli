@@ -203,13 +203,42 @@ def build_prompt(q, opts, perm, key):
     return p["system"], p["user"].format(q=q, opts=block)
 
 
+def read_pred_file(path):
+    """ids + probs from a run file: a plain .npz, or a download .zip that holds the .npz (or its .npy files)
+    inside, possibly in a sub-folder."""
+    import io
+    import zipfile
+    try:
+        z = np.load(path, allow_pickle=False)
+        if "probs" in z.files and "ids" in z.files:
+            return {"ids": z["ids"], "probs": z["probs"]}
+    except (ValueError, OSError):
+        pass
+    with zipfile.ZipFile(path) as zf:
+        names = zf.namelist()
+        inner = sorted(n for n in names if n.endswith(".npz"))
+        if inner:
+            parts = [np.load(io.BytesIO(zf.read(n)), allow_pickle=False) for n in inner]
+            print(f"[teacher] {os.path.basename(path)}: reading {inner}", flush=True)
+            return {"ids": np.concatenate([q["ids"] for q in parts]),
+                    "probs": np.concatenate([q["probs"] for q in parts])}
+        pr = [n for n in names if n.endswith("probs.npy")]
+        if pr:
+            pre = pr[0][:-len("probs.npy")]
+            if pre + "ids.npy" in names:
+                ids = np.load(io.BytesIO(zf.read(pre + "ids.npy")), allow_pickle=True)
+                return {"ids": np.asarray(ids).astype(str),
+                        "probs": np.load(io.BytesIO(zf.read(pr[0])), allow_pickle=False)}
+    raise SystemExit(f"{path}: no ids/probs found. Contents: {names[:20]}")
+
+
 def load_teacher(specs, default_T, labels):
     """specs: "file.npz" or "file.npz:T" or "file.npz:auto" (T fitted to the labels the file covers).
     Later files win where they overlap."""
     out = {}
     for spec in specs:
         path, _, t = spec.rpartition(":") if re.search(r":(auto|[0-9.]+)$", spec) else (spec, "", "")
-        z = np.load(path, allow_pickle=False)
+        z = read_pred_file(path)
         P0 = z["probs"].mean(1).astype(np.float64) + 1e-12
         P0 /= P0.sum(1, keepdims=True)
         ids = list(map(str, z["ids"]))
