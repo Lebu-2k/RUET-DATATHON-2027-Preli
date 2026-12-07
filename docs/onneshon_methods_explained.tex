@@ -1,0 +1,881 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage[dvipsnames]{xcolor}
+\usepackage[most]{tcolorbox}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage[colorlinks=true,linkcolor=NavyBlue,urlcolor=NavyBlue,citecolor=NavyBlue]{hyperref}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+
+\newtcolorbox{project}[1][]{colback=Green!5,colframe=Green!50!black,fonttitle=\bfseries,
+  title={In our project#1},breakable}
+\newtcolorbox{intuition}{colback=NavyBlue!4,colframe=NavyBlue!60,fonttitle=\bfseries,title={Intuition},breakable}
+\newtcolorbox{learn}{colback=Orange!5,colframe=Orange!70!black,fonttitle=\bfseries,title={Learn more},breakable}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\softmax}{\operatorname{softmax}}
+
+\title{\textbf{Onneshon: the machine-learning ideas behind our pipeline}\\[4pt]
+\large A study guide to every method we and our teammates used for the\\
+RUET CSE Fest 2K27 Datathon (Bangla cultural visual question answering)}
+\author{}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section{How to read this document}
+%=====================================================================
+This guide explains the ideas behind everything our team has built so far: the zero-shot
+pipelines with the large Gemma models, the tiling and option-shuffling tricks, the confidence
+cascade, the fine-tuning of Qwen3.5-9B with LoRA and DoRA, knowledge distillation from the
+Gemma 26B, the external Bangladesh datasets, ensembling and stacking, and retrieval (RAG).
+
+Each section has three parts:
+\begin{itemize}
+  \item the \textbf{idea} in plain words, with the maths where it helps;
+  \item a green box \textbf{``In our project''} that ties it to the notebooks, scripts and numbers we actually have;
+  \item an orange box \textbf{``Learn more''} with the papers, courses and articles to go deeper.
+\end{itemize}
+Prerequisites: high-school algebra, the idea of a function, and basic probability. Section~\ref{sec:foundations}
+covers the machine-learning basics you need for the rest.
+
+\begin{learn}
+If you want a single path through the whole field, in this order:
+\begin{enumerate}
+  \item 3Blue1Brown, \emph{Neural networks} video series (intuition for neurons, gradient descent, backpropagation,
+        transformers): \url{https://www.3blue1brown.com/topics/neural-networks}
+  \item Andrej Karpathy, \emph{Neural Networks: Zero to Hero} (build everything from scratch in Python, up to GPT):
+        \url{https://karpathy.ai/zero-to-hero.html}
+  \item \emph{Dive into Deep Learning} (free interactive book with code): \url{https://d2l.ai}
+  \item Hugging Face courses (LLMs, transformers, fine-tuning in practice): \url{https://huggingface.co/learn}
+  \item Stanford CS231n (vision) and CS224n (language) lecture notes: \url{https://cs231n.github.io},
+        \url{https://web.stanford.edu/class/cs224n/}
+\end{enumerate}
+\end{learn}
+
+%=====================================================================
+\section{The task and how it is scored}\label{sec:task}
+%=====================================================================
+Each example is an \textbf{image}, a \textbf{question in Bangla}, and \textbf{five options} labelled A--E.
+Exactly one option is right. The score is \textbf{accuracy}: the fraction of test questions answered correctly.
+\begin{itemize}
+  \item \texttt{train.jsonl}: 2{,}976 questions with answers (what we may learn from).
+  \item \texttt{test.jsonl}: 3{,}947 questions without answers (what Kaggle scores; we never see their labels).
+  \item Stage~2 (on site): about 10{,}000 new questions in at most 12~hours, i.e.\ about 4.1~seconds per question.
+\end{itemize}
+This kind of task is called \textbf{visual question answering (VQA)} in multiple-choice form. Many questions are
+about things specific to Bangladesh (foods, tools, festivals, places, historical events), which is why general
+models struggle and why Bangladesh-specific data helps.
+
+\paragraph{Rules that shape our methods.} Only open-weight models run locally; no external AI APIs; the
+submission runs offline; no hard-coded answers and no use of test labels. These rules are why we use
+models like Gemma and Qwen (weights we can download), and why we avoid anything that trains on the test set.
+
+\paragraph{Generalisation.} The whole game of machine learning is doing well on \emph{data the model has not
+seen}. A model that memorises the training answers but fails on new questions is \textbf{overfitting}.
+Every evaluation trick in Section~\ref{sec:eval} exists to measure performance on unseen data honestly.
+
+%=====================================================================
+\section{Foundations: what a neural network learns}\label{sec:foundations}
+%=====================================================================
+\subsection{Models, parameters and loss}
+A model is a function $f_\theta(x)$ with adjustable numbers $\theta$ (the \textbf{parameters} or
+\textbf{weights}). A 9B model has about 9 billion of them. Training means choosing $\theta$ so that the
+model's outputs match the data. We measure the mismatch with a \textbf{loss function} $\mathcal{L}(\theta)$:
+small loss = good predictions on the training data.
+
+\subsection{Logits, softmax and probabilities}
+For a classification problem with $K$ classes (here $K=5$ letters), the model outputs one real number per
+class, the \textbf{logits} $z_1,\dots,z_K$. They are turned into probabilities by the \textbf{softmax}:
+\[
+p_k \;=\; \softmax(z)_k \;=\; \frac{e^{z_k}}{\sum_{j=1}^{K} e^{z_j}} .
+\]
+Softmax only cares about \emph{differences} between logits: adding the same constant to all $z_k$ changes
+nothing. The \textbf{log-probability} is $\log p_k = z_k - \log\sum_j e^{z_j}$; the second term is the
+\textbf{log-sum-exp} (LSE), a ``soft maximum'' of the logits.
+
+\subsection{Cross-entropy loss}
+If the correct class is $y$, the standard loss is the \textbf{cross-entropy} (or negative log-likelihood)
+\[
+\mathcal{L} = -\log p_y .
+\]
+It is $0$ when the model gives the right answer probability $1$, and grows without bound as $p_y \to 0$.
+Minimising it pushes the right answer's logit up and the others down.
+
+\subsection{Gradient descent and backpropagation}
+The \textbf{gradient} $\nabla_\theta \mathcal{L}$ says, for every parameter, in which direction the loss
+increases. \textbf{Gradient descent} takes a small step the other way:
+\[
+\theta \leftarrow \theta - \eta \, \nabla_\theta \mathcal{L},
+\]
+where $\eta$ is the \textbf{learning rate}. \textbf{Backpropagation} is the algorithm (the chain rule of calculus,
+applied layer by layer from the output back to the input) that computes all these gradients efficiently.
+In practice we compute the gradient on one example or a small group (a \textbf{batch}) at a time:
+\textbf{stochastic gradient descent}. One pass over the whole training set is an \textbf{epoch}.
+
+\subsection{Forward pass, backward pass, and why training needs more memory than inference}
+Running the model on an input is the \textbf{forward pass}. Computing gradients is the \textbf{backward
+pass}, and it needs the intermediate results (\textbf{activations}) of the forward pass. So training must
+store activations for every layer, plus gradients and optimiser state for every trainable parameter;
+inference stores none of that. This is why a model that answers questions comfortably on a GPU may not fit
+when you try to train it, and why we use the memory tricks in Section~\ref{sec:training}.
+
+\begin{learn}
+\begin{itemize}
+  \item 3Blue1Brown, \emph{But what is a neural network?} and \emph{Backpropagation} episodes (link above).
+  \item Karpathy, \emph{The spelled-out intro to neural networks and backpropagation: building micrograd}
+        (first video of Zero to Hero).
+  \item \emph{Dive into Deep Learning}, chapters 3--5 (linear models, softmax regression, multilayer perceptrons).
+  \item Goodfellow, Bengio, Courville, \emph{Deep Learning} (free online), chapters 5--6 and 8:
+        \url{https://www.deeplearningbook.org}
+\end{itemize}
+\end{learn}
+
+%=====================================================================
+\section{Transformers and vision-language models}\label{sec:vlm}
+%=====================================================================
+\subsection{Tokens and embeddings}
+Language models do not read letters; they read \textbf{tokens}, pieces of text from a fixed vocabulary
+(Qwen3.5 has 248{,}320 of them). A \textbf{tokenizer} splits text into tokens. Each token id is mapped to a
+vector of numbers (for Qwen3.5-9B, 4{,}096 numbers) by the \textbf{embedding table}. Bangla text usually
+needs more tokens per word than English, which makes Bangla prompts longer.
+
+\subsection{Attention}
+The core of a transformer is \textbf{self-attention}. Each token produces a \emph{query} $q$, a \emph{key} $k$
+and a \emph{value} $v$ (three linear projections of its vector). Token $i$ looks at every earlier token $j$,
+scores how relevant it is with $q_i\cdot k_j$, turns the scores into weights with softmax, and takes the
+weighted average of the values:
+\[
+\mathrm{Attention}(Q,K,V) = \softmax\!\left(\frac{QK^\top}{\sqrt{d}}\right) V .
+\]
+This lets every word ``look at'' every other word (and every image patch). Stacking dozens of
+attention + feed-forward (MLP) layers gives a transformer. The cost of ordinary attention grows with the
+\emph{square} of the sequence length.
+
+\subsection{Generating text: next-token prediction}
+A language model is trained to predict the \textbf{next token}. At the last position it outputs one logit for
+every token in the vocabulary. The model ``answers'' by picking (or sampling) the next token from that
+distribution. We exploit exactly this in Section~\ref{sec:mcq}.
+
+\subsection{Vision encoders and vision-language models (VLMs)}
+A \textbf{Vision Transformer (ViT)} cuts an image into small square patches (e.g.\ $14\times14$ or
+$16\times16$ pixels), turns each patch into a vector, and runs a transformer over them. Encoders trained with
+image--text pairs (\textbf{CLIP}, \textbf{SigLIP}) learn vectors where an image and its caption land close
+together. A \textbf{VLM} (vision-language model) connects such a vision encoder to a language model with a
+small \textbf{projector}: the image becomes a few hundred ``image tokens'' placed in the prompt next to the text
+tokens, and the language model reads them like words.
+
+\textbf{Resolution matters:} more pixels means more image tokens, which shows more detail (small text on a
+sign, the shape of a fishing net) but costs more compute and memory.
+
+\begin{project}
+\begin{itemize}
+  \item \textbf{Gemma 4 31B}: our strongest model, used zero-shot (no fine-tuning). ``560'' and ``280'' in our
+        notebooks are image-token budgets: 560 tokens is the full image at higher detail; 280 is cheaper.
+  \item \textbf{Gemma 4 26B-A4B}: a \emph{mixture-of-experts} model (Section~\ref{sec:moe}); used as the
+        teacher for distillation.
+  \item \textbf{Qwen3.5-9B}: the model we fine-tune; small enough for a T4 or an RTX 3080 in 4-bit.
+  \item \texttt{max\_pixels = 401{,}408} limits Qwen's image size (about $633\times633$ pixels), which controls
+        how many image tokens it gets. Our training prompts are about 730 tokens long, most of them image tokens.
+\end{itemize}
+\end{project}
+
+\subsection{Mixture of experts (MoE)}\label{sec:moe}
+In an MoE layer, the feed-forward part is split into many ``experts'' and a small \emph{router} sends each token
+to only a few of them. The model can have many parameters in total but use only a fraction per token.
+``26B-A4B'' means 26 billion parameters in total, about 4 billion \emph{active} per token: knowledge of a big
+model at the speed of a small one.
+
+\subsection{Linear attention and Gated DeltaNet (Qwen3.5)}
+Qwen3.5 is a \textbf{hybrid}: most layers use \textbf{linear attention} (Gated DeltaNet) and only some use
+ordinary attention. Linear attention keeps a fixed-size ``memory'' matrix that is updated token by token,
+so its cost grows \emph{linearly} with length instead of quadratically. The \emph{delta rule} updates that
+memory by correcting what it currently predicts for each key (like a tiny learning step per token), and
+the \emph{gate} lets it forget old information. Efficient GPU code for these layers lives in the
+\texttt{flash-linear-attention} library (written in Triton, a language for GPU kernels); without it,
+transformers falls back to slower plain PyTorch.
+
+\begin{project}[: the RTX 3080 crashes]
+The ``illegal memory access'' crashes were in the GPU \emph{kernels} (the low-level code), not in the model's
+maths. One cause was a downloaded kernel for the Gated DeltaNet layers; another was the vision tower being
+quantised to 4-bit by mistake, which triggered a slower, fragile code path. Fixing the quantisation settings
+removed the crash.
+\end{project}
+
+\begin{learn}
+\begin{itemize}
+  \item Vaswani et al., \emph{Attention Is All You Need} (2017): \url{https://arxiv.org/abs/1706.03762}
+  \item Jay Alammar, \emph{The Illustrated Transformer}: \url{https://jalammar.github.io/illustrated-transformer/}
+  \item Karpathy, \emph{Let's build GPT: from scratch, in code, spelled out} (Zero to Hero).
+  \item Dosovitskiy et al., \emph{An Image is Worth 16x16 Words} (ViT): \url{https://arxiv.org/abs/2010.11929}
+  \item Radford et al., \emph{CLIP}: \url{https://arxiv.org/abs/2103.00020};
+        Zhai et al., \emph{SigLIP}: \url{https://arxiv.org/abs/2303.15343};
+        Tschannen et al., \emph{SigLIP 2}: \url{https://arxiv.org/abs/2502.14786}
+  \item Liu et al., \emph{Visual Instruction Tuning} (LLaVA, the classic VLM recipe): \url{https://arxiv.org/abs/2304.08485}
+  \item Gemma 3 technical report (architecture family of Gemma 4): \url{https://arxiv.org/abs/2503.19786};
+        Qwen2.5-VL technical report (Qwen's vision design): \url{https://arxiv.org/abs/2502.13923}
+  \item Shazeer et al., \emph{Outrageously Large Neural Networks} (MoE): \url{https://arxiv.org/abs/1701.06538};
+        Fedus et al., \emph{Switch Transformers}: \url{https://arxiv.org/abs/2101.03961}
+  \item Yang et al., \emph{Parallelizing Linear Transformers with the Delta Rule}: \url{https://arxiv.org/abs/2406.06484};
+        Yang et al., \emph{Gated Delta Networks}: \url{https://arxiv.org/abs/2412.06464}
+  \item Hugging Face blog, \emph{Vision Language Models Explained}: \url{https://huggingface.co/blog/vlms}
+\end{itemize}
+\end{learn}
+
+%=====================================================================
+\section{Answering multiple-choice questions with a language model}\label{sec:mcq}
+%=====================================================================
+\subsection{Letter scoring instead of free text}
+We could let the model write an answer and then parse it, but that is slow and brittle. Instead we build a
+prompt that ends right before the answer (``\dots Write only the letter of the correct option.''), run
+\emph{one} forward pass, and read the logits of the five letter tokens at the last position. The letter with the
+highest logit is the answer; softmax over the five letter logits gives a probability for each option.
+This costs one forward pass per question and never produces an unparseable answer.
+
+\subsection{Merging token variants with log-sum-exp}
+The tokenizer may have several tokens for the same letter: ``A'' and `` A'' (with a leading space). The model
+might put its probability on either. We combine them with log-sum-exp:
+\[
+z_A = \log\!\left(e^{z_{\text{``A''}}} + e^{z_{\text{`` A''}}}\right),
+\]
+which is exactly the logit of the event ``the next token is \emph{some} form of A''.
+
+\begin{project}
+The teammate's \texttt{vqa\_finetune.py} and my \texttt{qwen9b\_dora\_3080.py} both do this (letter ids
+\texttt{[[32, 357], [33, 417], \dots]} in the log are ``A'' and `` A'', ``B'' and `` B'', and so on). The
+``letter mass'' column in the teammate's files is the total probability the model put on any letter token:
+close to 1 means the model is following the instruction.
+\end{project}
+
+\subsection{Position bias and option shuffling}
+Language models have a \textbf{selection bias}: they prefer some letters or positions regardless of content
+(for example, a slight preference for ``A'' or for the last option). If we change the order of the options,
+the answer can change. Two tools fix this:
+\begin{itemize}
+  \item \textbf{Test-time augmentation (TTA) with permutations}: ask the same question several times with the
+        options in different orders, map each answer back to the original options, and average. Cyclic shifts
+        (A B C D E $\to$ B C D E A $\to$ \dots) put every option in every position exactly once.
+  \item \textbf{Shuffling during training}: show the options in a new random order each time a question is
+        seen, so the fine-tuned model cannot learn ``the answer is usually C''.
+\end{itemize}
+
+\begin{project}
+\begin{itemize}
+  \item The 0.849544 submission used ``5$\times$ cyclic TTA'' on the hardest questions; the fine-tuning scripts
+        reshuffle options every epoch; my held-out check scores each question in two orders (identity and
+        reversed).
+  \item \textbf{Mapping back}: if slot $s$ shows original option $\pi(s)$, the probability of slot $s$ is
+        credited to option $\pi(s)$. Getting this mapping right is essential: a bug here silently scrambles
+        every answer.
+\end{itemize}
+\end{project}
+
+\subsection{Averaging probabilities versus averaging logits}
+With several predictions (from TTA views or from several models) we can average probabilities, or average
+logits / log-probabilities. Averaging log-probabilities is like multiplying probabilities (a
+\emph{geometric} mean): one confident view counts more, and a view that rules an option out strongly
+pulls it down. When models are very confident (probabilities like $0.9999$), probabilities \emph{saturate}: the
+differences that matter hide in the 4th decimal place, while logits keep them visible. This is why the
+teammate's switch from probability averaging to logit averaging moved the score from 0.849544 to 0.852077.
+
+\subsection{Calibration and temperature}
+A model is \textbf{calibrated} if, among the answers it gives with 90\% confidence, about 90\% are right. Big
+models are often over-confident. \textbf{Temperature scaling} divides the logits by a number $T>0$ before
+softmax:
+\[
+p_k(T) = \frac{e^{z_k/T}}{\sum_j e^{z_j/T}} .
+\]
+$T>1$ softens the distribution, $T<1$ sharpens it, and the predicted answer never changes. $T$ is fitted on
+labelled data by minimising the cross-entropy. Equivalent for probabilities: $p_k(T) \propto p_k^{1/T}$.
+
+\begin{project}
+The 31B tiled pipeline gives probability above 0.99 to 87\% of held-out questions, but only 92\% of those are
+right: over-confident. The 26B's temperature was fitted at $T=4.43$; for the 31B file my script fits about
+$T\approx6$. In the error analysis, many of the 31B's wrong answers had confidence 0.95--1.00.
+\end{project}
+
+\begin{learn}
+\begin{itemize}
+  \item Zheng et al., \emph{Large Language Models Are Not Robust Multiple Choice Selectors} (selection bias):
+        \url{https://arxiv.org/abs/2309.03882}
+  \item Pezeshkpour \& Hruschka, \emph{LLMs' sensitivity to the order of options}: \url{https://arxiv.org/abs/2308.11483}
+  \item Guo et al., \emph{On Calibration of Modern Neural Networks} (temperature scaling): \url{https://arxiv.org/abs/1706.04599}
+  \item Robinson \& Wingate, \emph{Leveraging LLMs for Multiple Choice Question Answering}
+        (scoring letters instead of free text): \url{https://arxiv.org/abs/2210.12353}
+\end{itemize}
+\end{learn}
+
+%=====================================================================
+\section{Inference-time techniques: tiling, KV cache, cascades}\label{sec:inference}
+%=====================================================================
+\subsection{Tiling: looking at the image in pieces}
+A VLM sees an image at a fixed token budget, so small details get blurred. \textbf{Tiling} cuts the image into
+overlapping crops (tiles), encodes the whole image \emph{and} each tile, and gives all of them to the model.
+Each tile is seen at higher effective resolution. The cost is many more image tokens, so it is slow.
+
+\begin{project}
+On our 300 held-out questions: the 31B at 560 tokens scored 0.843; with 4 tiles at 280 tokens each, 0.883
+(+4.0 points; McNemar $p=0.012$). Tiling cost 8.9~s per question versus 4.3~s.
+The teammate's version uses tiles with 10\% overlap.
+\end{project}
+
+\subsection{KV cache and prefix reuse}
+In a transformer, each token's keys and values (``KV'') depend only on the tokens before it. If several prompts
+share the same beginning (the image tokens plus the question), we can compute that \textbf{prefix} once, keep its
+keys and values (the \textbf{KV cache}), and only process the different endings (the option lists in different
+orders). The teammate's ``KV-cached tiled cyclic TTA'' uses this to make 5 option orders almost as cheap as one.
+
+\subsection{The confidence cascade}
+Tiling helps but is too slow to run on every question within the time limit. A \textbf{cascade} runs the cheap
+model on everything, then spends the expensive model only on the questions where the cheap one is unsure.
+A good measure of confidence is the \textbf{margin}: the difference between the top two logits (or
+probabilities). Small margin = unsure.
+\begin{enumerate}
+  \item Run the base pass (560 tokens) on all questions.
+  \item Sort questions by margin; send the least confident fraction (e.g.\ 20\%) to tiling.
+  \item Combine; stop early if the time budget runs out (time-aware scheduling).
+\end{enumerate}
+
+\begin{project}
+In the 2-hour test, routing only the least-confident 20\% to tiles already gave the full tiling gain (0.883):
+13 questions fixed, 1 broken, $p=0.002$. Beyond 20\% it stopped improving (``saturates''). That is why the
+cascade is much cheaper than tiling everything. For Stage 2 (4.1~s per question), the plan was a 280-token base
+pass plus tiles on about 17\% of questions.
+\end{project}
+
+\begin{learn}
+\begin{itemize}
+  \item Liu et al., \emph{LLaVA-NeXT: Improved reasoning, OCR, and world knowledge} (``AnyRes'' tiling):
+        \url{https://llava-vl.github.io/blog/2024-01-30-llava-next/};
+        Li et al., \emph{Monkey: Image Resolution and Text Label Are Important}: \url{https://arxiv.org/abs/2311.06607}
+  \item Pope et al., \emph{Efficiently Scaling Transformer Inference} (KV cache and its costs): \url{https://arxiv.org/abs/2211.05102}
+  \item Hugging Face docs, \emph{KV cache strategies}: \url{https://huggingface.co/docs/transformers/kv_cache}
+  \item Viola \& Jones (2001) introduced cascades for face detection; a modern take for language models:
+        Chen et al., \emph{FrugalGPT}: \url{https://arxiv.org/abs/2305.05176}
+\end{itemize}
+\end{learn}
+
+%=====================================================================
+\section{Numbers on a GPU: precision and quantisation}\label{sec:precision}
+%=====================================================================
+\subsection{Floating-point formats}
+Every weight and activation is stored as a number with limited precision:
+\begin{center}
+\begin{tabular}{lccp{6.6cm}}
+\toprule
+Format & Bits & Largest value & Notes \\
+\midrule
+fp32 & 32 & $\approx 3\times10^{38}$ & full precision, slow, big \\
+fp16 & 16 & 65{,}504 & fast on T4; \textbf{overflows} easily (values $>65{,}504$ become $\infty$) \\
+bf16 & 16 & $\approx 3\times10^{38}$ & same range as fp32, less precision; needs Ampere GPUs (RTX 30xx) or newer \\
+\bottomrule
+\end{tabular}
+\end{center}
+Training in 16-bit is called \textbf{mixed precision}. With fp16, tiny gradients can round to zero, so a
+\textbf{gradient scaler} multiplies the loss by a large factor before the backward pass and divides it out
+afterwards. bf16 does not need this. This is why the T4 (no bf16) runs used fp16 + GradScaler, and the 3080 run
+uses bf16 without one. Non-finite scores (NaN/$\infty$) in our early Qwen runs on the T4 were fp16 overflows; the
+fix was computing in fp32 for those layers.
+
+\subsection{Quantisation: 4-bit weights}
+A 9B model in bf16 needs about 18~GB just for the weights, more than a 10~GB card. \textbf{Quantisation} stores
+each weight with fewer bits. In \textbf{block-wise} quantisation, weights are grouped into small blocks (e.g.\ 64);
+each block stores one scale factor and each weight a 4-bit code. When a layer runs, the weights are converted
+back (\textbf{dequantised}) to bf16 on the fly.
+\begin{itemize}
+  \item \textbf{NF4} (``4-bit NormalFloat''): the 16 code values are placed where normally distributed weights
+        actually fall, so precision is spent where weights are dense. Better than evenly spaced 4-bit codes.
+  \item \textbf{Double quantisation}: the per-block scale factors are themselves quantised, saving about
+        0.4 bits per weight.
+  \item \textbf{Skipped modules}: some parts are kept in 16-bit because they are small or sensitive, such as the
+        vision tower and the output layer (\texttt{lm\_head}).
+\end{itemize}
+
+\begin{project}[: the vision-tower bug]
+Newer versions of transformers match the names of ``skipped'' modules from the start of the module path.
+\texttt{"visual"} no longer matched \texttt{"model.visual.blocks.0\dots"}, so the vision tower was quantised to
+4-bit by accident. Symptoms: the warning ``inner dimension (4304) is not aligned'' (4304 is the vision MLP size),
+slightly worse image understanding, and the crash on the 3080. Adding the pattern \texttt{".*visual"} fixed it.
+\end{project}
+
+\subsection{Memory budget on a 10 GB card}
+Rough accounting for Qwen3.5-9B training on the 3080:
+\begin{itemize}
+  \item 4-bit language-model weights: about 4.5~GB; vision tower in bf16: about 0.9~GB.
+  \item The output layer (\texttt{lm\_head}) has one row per vocabulary token: $248{,}320\times4{,}096$ numbers
+        $\approx 2$~GB. We only ever read the five letter rows, so the script \textbf{keeps only those rows}.
+        This gives exactly the same letter logits (checked in the log: ``max log-prob gap 0.0000'').
+  \item The input embedding table is another 2~GB; only a few hundred rows are looked up per question,
+        so the script keeps it in normal RAM and copies the needed rows to the GPU.
+  \item Adapter weights (Section~\ref{sec:peft}) plus their optimiser state, and the activations of one example.
+\end{itemize}
+Result: 3.56~GB after loading, 8.1~GB peak during training.
+
+\begin{learn}
+\begin{itemize}
+  \item Micikevicius et al., \emph{Mixed Precision Training}: \url{https://arxiv.org/abs/1710.03740}
+  \item Dettmers et al., \emph{LLM.int8()}: \url{https://arxiv.org/abs/2208.07339}
+  \item Dettmers et al., \emph{QLoRA} (introduces NF4 and double quantisation): \url{https://arxiv.org/abs/2305.14314}
+  \item Hugging Face blog, \emph{Making LLMs even more accessible with bitsandbytes, 4-bit quantization and QLoRA}:
+        \url{https://huggingface.co/blog/4bit-transformers-bitsandbytes}
+  \item Maarten Grootendorst, \emph{A Visual Guide to Quantization}:
+        \url{https://newsletter.maartengrootendorst.com/p/a-visual-guide-to-quantization}
+\end{itemize}
+\end{learn}
+
+%=====================================================================
+\section{Parameter-efficient fine-tuning: LoRA, QLoRA, DoRA}\label{sec:peft}
+%=====================================================================
+\subsection{Why not train all the weights?}
+\textbf{Fine-tuning} continues training a pre-trained model on our task. Full fine-tuning of 9B weights needs
+the weights, their gradients, and the Adam optimiser's two extra numbers per weight in high precision: well over
+100~GB. \textbf{Parameter-efficient fine-tuning (PEFT)} freezes the original weights and trains a small number of
+new ones.
+
+\subsection{LoRA: low-rank adaptation}
+For a frozen weight matrix $W_0\in\R^{d\times k}$ (a linear layer), LoRA learns a small correction:
+\[
+W = W_0 + \Delta W, \qquad \Delta W = \frac{\alpha}{r}\, B A, \quad B\in\R^{d\times r},\; A\in\R^{r\times k},\; r \ll \min(d,k).
+\]
+\begin{itemize}
+  \item $r$ is the \textbf{rank} (we use $r=16$). A $4096\times4096$ matrix has 16.8M numbers; its LoRA update has
+        $16\times(4096+4096)\approx131$k: about 128 times fewer.
+  \item $B$ starts at zero, so at the start the model is exactly the original model.
+  \item $\alpha$ (we use 32) scales the update; $\alpha/r$ is the effective multiplier.
+  \item \textbf{Target modules}: which linear layers get adapters. We use all linear layers of the language model
+        (attention projections \texttt{q,k,v,o}, the Gated DeltaNet projections \texttt{in\_proj\_*}, \texttt{out\_proj},
+        and the MLP \texttt{gate,up,down}); the vision tower is left frozen.
+  \item \textbf{LoRA dropout} (0.05): randomly zeroes some inputs to the adapter during training, a mild
+        regulariser against overfitting.
+\end{itemize}
+Why it works: the change needed to adapt a big model to a narrow task seems to be ``low-rank'' (it lives in a
+small subspace), so a rank-16 update captures most of it.
+
+\subsection{QLoRA}
+\textbf{QLoRA} = LoRA on top of a 4-bit quantised base model. The frozen $W_0$ is stored in NF4; the small $A$ and
+$B$ are kept in 16/32-bit and trained. Gradients flow \emph{through} the dequantised $W_0$ but never update it.
+This is what lets a 9B model train on a single consumer GPU.
+
+\subsection{DoRA: weight-decomposed low-rank adaptation}
+Any weight matrix can be written as a \textbf{magnitude} times a \textbf{direction}, column by column:
+\[
+W = m \cdot \frac{V}{\lVert V\rVert_c},
+\]
+where $\lVert V\rVert_c$ is the vector of column norms and $m$ is a vector of magnitudes. DoRA trains the
+magnitude $m$ directly (one number per column) and updates the direction with LoRA:
+\[
+W' = m \cdot \frac{W_0 + BA}{\lVert W_0 + BA\rVert_c} .
+\]
+The DoRA authors found that full fine-tuning tends to change magnitude and direction in a different pattern from
+plain LoRA, and that separating them makes LoRA behave more like full fine-tuning, usually giving a small
+accuracy gain at the same rank.
+
+\textbf{Cost:} computing $\lVert W_0 + BA\rVert_c$ needs the full $W_0$, which is 4-bit and must be dequantised
+on every step. That is why DoRA on a 4-bit model (``QDoRA'') is noticeably slower than QLoRA, and part of why the
+3080 run takes 3.5~s per question.
+
+\begin{project}
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+ & Teammate (T4) & Me (RTX 3080) \\
+\midrule
+Adapter & LoRA $r=16$, $\alpha=32$ & DoRA $r=16$, $\alpha=32$ \\
+Base & 4-bit NF4, fp16 compute & 4-bit NF4, bf16 compute \\
+Trainable parameters & slightly fewer & 44.7M (incl.\ magnitudes) \\
+\bottomrule
+\end{tabular}
+\end{center}
+The adapter is saved separately (\texttt{adapter\_model.safetensors}, a few hundred MB) and can be loaded on top
+of the original Qwen3.5-9B anywhere, including Kaggle.
+\end{project}
+
+\begin{learn}
+\begin{itemize}
+  \item Hu et al., \emph{LoRA: Low-Rank Adaptation of Large Language Models}: \url{https://arxiv.org/abs/2106.09685}
+  \item Dettmers et al., \emph{QLoRA}: \url{https://arxiv.org/abs/2305.14314}
+  \item Liu et al., \emph{DoRA: Weight-Decomposed Low-Rank Adaptation}: \url{https://arxiv.org/abs/2402.09353}
+  \item Sebastian Raschka, \emph{Improving LoRA: Implementing DoRA from Scratch}:
+        \url{https://magazine.sebastianraschka.com/p/lora-and-dora-from-scratch}
+  \item Hugging Face PEFT documentation (LoRA, DoRA options): \url{https://huggingface.co/docs/peft}
+\end{itemize}
+\end{learn}
+
+%=====================================================================
+\section{The training recipe}\label{sec:training}
+%=====================================================================
+\subsection{The loss: letters only}
+We train on the same thing we predict: the five letter logits after the prompt. The loss is cross-entropy on the
+slot that shows the correct option (after shuffling). Training only on the letter keeps the model's job simple
+and matches exactly how it is scored.
+
+\subsection{Label smoothing}
+Plain cross-entropy wants probability 1 on the right answer, which rewards over-confidence. \textbf{Label smoothing}
+mixes the one-hot target with a uniform distribution. With smoothing $\varepsilon$ (we use 0.05) and $K=5$ options:
+\[
+\mathcal{L} = -(1-\varepsilon)\log p_y \;-\; \varepsilon \cdot \frac{1}{K}\sum_{k=1}^{K}\log p_k .
+\]
+The model is gently pushed to keep some probability on the other options, which usually improves calibration
+and generalisation, especially when some training labels are noisy (likely in external datasets).
+
+\subsection{Knowledge distillation}
+A \textbf{teacher} (here the Gemma 26B) has already answered every training question. Its probabilities carry more
+information than the single right letter: for example, ``B is right, but C is quite plausible, and A, D, E are
+clearly wrong''. This is Hinton's ``dark knowledge''. The \textbf{student} (Qwen) is trained to match it with the
+\textbf{Kullback--Leibler divergence}:
+\[
+\mathrm{KL}(t \,\|\, p) = \sum_k t_k \left(\log t_k - \log p_k\right),
+\]
+which is 0 when the student's probabilities $p$ equal the teacher's $t$. Our total loss is
+\[
+\mathcal{L} = (1-\lambda)\,\mathcal{L}_{\text{label}} + \lambda\,\mathrm{KL}(t\,\|\,p), \qquad \lambda = 0.3 .
+\]
+The teacher's probabilities are first softened with a temperature ($t \propto p_{\text{teacher}}^{1/T}$, $T=4.43$),
+because a near-one-hot teacher carries almost no extra information.
+
+\begin{project}[: who can be the teacher]
+A teacher needs predictions for the questions the student \emph{trains on}. The 26B file
+(\texttt{gemma4-26b-a4b\_\_train\_\_\dots}) covers all 2{,}976 training questions, so it works. The 31B files cover
+only the 596 held-out questions or the test set, so they cannot be teachers. Using test-set predictions as
+targets (\textbf{pseudo-labelling}) was rejected: it risks the ``no test labels'' rule, does not help Stage~2, and
+makes Qwen copy the 31B, which destroys the ensemble gain (Section~\ref{sec:ensemble}). The extra external
+questions have no teacher and train on their answer key only.
+\end{project}
+
+\subsection{Optimiser: AdamW}
+\textbf{Adam} keeps, for every parameter, a running average of its gradient (momentum) and of its squared gradient
+(per-parameter step size). It adapts quickly and works well for transformers. \textbf{AdamW} applies
+\textbf{weight decay} (pulling weights slightly toward zero each step, a regulariser) separately from the gradient
+update, which is the correct way to combine the two. Its memory cost (2 extra numbers per trainable parameter) is
+small for an adapter but huge for full fine-tuning.
+
+\subsection{Learning-rate schedule: warmup and cosine decay}
+\begin{itemize}
+  \item \textbf{Warmup}: the learning rate rises linearly from almost 0 over the first steps (we use 20 optimiser
+        steps). Early on, Adam's statistics are unreliable and big steps can damage the pre-trained model.
+  \item \textbf{Cosine decay}: then it falls along a half cosine from the peak ($10^{-4}$) to a floor (10\% of the
+        peak) at the end of the planned run. Large steps early make fast progress; small steps late let the model
+        settle (``anneal'').
+\end{itemize}
+This is why stopping a 3-epoch run after epoch 2 is not the same as a 2-epoch run: the former stops while the
+learning rate is still at about a third of its peak.
+
+\subsection{Gradient accumulation}
+Our GPU fits only one question at a time. \textbf{Gradient accumulation} runs several questions (we use 8), adds up
+their gradients, and only then takes an optimiser step. Mathematically this equals a batch of 8, with less noise
+in each update than single-question steps.
+
+\subsection{Gradient clipping}
+If the total size (norm) of the gradient exceeds a limit (1.0), it is scaled down. This prevents one unusual
+example from causing a huge, destructive update.
+
+\subsection{Gradient checkpointing}
+Instead of storing every layer's activations for the backward pass, \textbf{gradient checkpointing} stores only a few
+and recomputes the rest during the backward pass. It trades roughly 30\% more compute for a large memory saving; it
+is what makes training fit in 8~GB. (The crash traceback showed \texttt{recompute\_fn}: that was checkpointing
+recomputing a layer.)
+
+\subsection{Epochs, overfitting and choosing the best epoch}
+More epochs let the model learn more, but eventually it starts memorising the training questions and held-out
+accuracy stops rising or drops. We therefore measure held-out accuracy after every epoch and keep the best one
+(a form of \textbf{early stopping}).
+
+\begin{project}
+Teammate's LoRA, held-out accuracy by epoch: 0.7013 $\to$ 0.7215 $\to$ 0.7315. Typical shape: big gain first,
+smaller gains later. My run additionally rotates a \emph{different} slice of 2{,}400 extra questions into each
+epoch (\texttt{--extra\_per\_epoch}), so each epoch also brings new material.
+\end{project}
+
+\subsection{Data augmentation and external data}
+\begin{itemize}
+  \item \textbf{Option shuffling} is data augmentation: the same question in a new order is a ``new'' example.
+  \item \textbf{External data} (BangladeshiVQA, BanglaVerse; about 13{,}800 questions after cleaning) adds
+        Bangladesh-specific images and facts. The risk is \textbf{domain shift}: different question styles, easier
+        wrong options, label noise. Balancing (about half competition, half external per epoch) limits the drift.
+  \item \textbf{Leakage guard}: an external image that is (almost) the same as a competition image would let the model
+        memorise answers it is later tested on. We compare \textbf{perceptual hashes} (Section~\ref{sec:retrieval})
+        and drop near-duplicates: 499 external questions were dropped this way.
+\end{itemize}
+
+\subsection{Checkpointing and resuming}
+Saving the adapter, optimiser state, learning-rate schedule and position in the epoch every 30 minutes means a crash
+or reboot loses at most 30 minutes. Because the per-epoch shuffling is seeded, a resumed run sees exactly the
+same questions in the same order as an uninterrupted one.
+
+\begin{learn}
+\begin{itemize}
+  \item Müller, Kornblith, Hinton, \emph{When Does Label Smoothing Help?}: \url{https://arxiv.org/abs/1906.02629};
+        original idea in Szegedy et al.\ (Inception v3): \url{https://arxiv.org/abs/1512.00567}
+  \item Hinton, Vinyals, Dean, \emph{Distilling the Knowledge in a Neural Network}: \url{https://arxiv.org/abs/1503.02531}
+  \item Kingma \& Ba, \emph{Adam}: \url{https://arxiv.org/abs/1412.6980};
+        Loshchilov \& Hutter, \emph{Decoupled Weight Decay Regularization} (AdamW): \url{https://arxiv.org/abs/1711.05101}
+  \item Loshchilov \& Hutter, \emph{SGDR} (cosine schedules): \url{https://arxiv.org/abs/1608.03983}
+  \item Chen et al., \emph{Training Deep Nets with Sublinear Memory Cost} (gradient checkpointing):
+        \url{https://arxiv.org/abs/1604.06174}
+  \item Pascanu et al., \emph{On the difficulty of training recurrent neural networks} (gradient clipping):
+        \url{https://arxiv.org/abs/1211.5063}
+  \item Andrej Karpathy, \emph{A Recipe for Training Neural Networks}: \url{https://karpathy.github.io/2019/04/25/recipe/}
+  \item Google, \emph{Deep Learning Tuning Playbook}: \url{https://github.com/google-research/tuning_playbook}
+\end{itemize}
+\end{learn}
+
+%=====================================================================
+\section{Evaluation: measuring honestly}\label{sec:eval}
+%=====================================================================
+\subsection{Held-out sets and leakage}
+To know how a model does on new questions, we keep some labelled questions out of training (a \textbf{held-out} or
+\textbf{validation} set) and score on them. \textbf{Leakage} is any way information about the held-out answers gets
+into training or model selection. Examples: training on the held-out rows, near-duplicate images in external data,
+or tuning many settings on the same small held-out set until one looks good by luck.
+
+\subsection{K-fold cross-validation and stratification}
+\textbf{$K$-fold cross-validation} splits the data into $K$ parts (folds), trains on $K-1$ and tests on the remaining
+one, rotating. Every question is held out exactly once. \textbf{Stratified} folds keep the class balance (here, how
+often each answer letter is correct) the same in every fold. We use the teammate's split,
+\texttt{StratifiedKFold(5, shuffle=True, random\_state=42)}; fold 0 has 596 questions. Because everyone uses
+the same fold 0, all held-out numbers are directly comparable.
+
+\subsection{How precise is an accuracy on 596 questions?}
+If true accuracy is $a$ and we test on $n$ questions, the measured accuracy has a \textbf{standard error}
+\[
+\mathrm{SE} = \sqrt{\frac{a(1-a)}{n}} \approx \sqrt{\frac{0.75\times0.25}{596}} \approx 0.018,
+\]
+about $\pm1.8$ points. A 95\% interval is roughly $\pm2\,\mathrm{SE} \approx \pm3.5$ points. So a 1-point difference
+between two models on 596 questions is not, by itself, convincing.
+
+\subsection{Comparing two models on the same questions: McNemar's test}
+When two models answer the \emph{same} questions, most questions are answered the same way by both, so what matters
+is the disagreements. Let $b$ = questions only model 1 gets right and $c$ = only model 2 gets right. If the models
+were equally good, $b$ and $c$ would be like coin flips. \textbf{McNemar's test} computes how unlikely the observed
+split is (the $p$-value). Example: 13 fixed vs 1 broken gives $p=0.002$, a real improvement; 7 vs 5 would not be.
+
+\subsection{Bootstrap confidence intervals}
+The \textbf{bootstrap} estimates uncertainty by resampling: draw $n$ questions \emph{with replacement} from the
+held-out set many times (e.g.\ 2{,}000), recompute the accuracy each time, and read off the 2.5th and 97.5th
+percentiles. No formula needed, and it works for any metric.
+
+\subsection{Duplicate detection with perceptual hashing}
+A \textbf{perceptual hash} summarises an image's coarse structure in a few bits so that visually similar images get
+similar hashes. \textbf{dHash} shrinks the image to $9\times8$ grey pixels and records, for each pair of horizontal
+neighbours, whether the brightness increases: 64 bits. The \textbf{Hamming distance} (number of differing bits)
+between two hashes measures similarity; $\le 4$--$6$ means ``almost certainly the same picture'' (resized,
+recompressed, slightly cropped). Stronger alternatives compare image embeddings (Section~\ref{sec:retrieval}).
+
+\begin{project}
+\begin{itemize}
+  \item 2-hour test: held-out set of 300 (100 + 200 ``FRESH'' questions never used for any decision), McNemar
+        and bootstrap reported for every variant.
+  \item Fine-tuning: fold 0 (596). Results there: Qwen zero-shot 0.6275, teammate's LoRA 0.7315,
+        26B 0.7768, 31B tiled 0.8406.
+  \item The leak guard in \texttt{qwen9b\_dora\_3080.py} drops external questions whose image is within Hamming
+        distance 6 of any competition image, or whose question text is identical.
+\end{itemize}
+\end{project}
+
+\begin{learn}
+\begin{itemize}
+  \item scikit-learn user guide, \emph{Cross-validation}: \url{https://scikit-learn.org/stable/modules/cross_validation.html}
+  \item Dietterich (1998), \emph{Approximate Statistical Tests for Comparing Supervised Classification Learning
+        Algorithms}, Neural Computation 10(7) (McNemar's test for classifiers).
+  \item Efron \& Tibshirani, \emph{An Introduction to the Bootstrap} (book); a short practical intro:
+        \url{https://machinelearningmastery.com/a-gentle-introduction-to-the-bootstrap-method/}
+  \item Kaufman et al., \emph{Leakage in Data Mining}: \url{https://dl.acm.org/doi/10.1145/2382577.2382579}
+  \item Neal Krawetz, \emph{Kind of Like That} (dHash explained):
+        \url{https://www.hackerfactor.com/blog/index.php?/archives/529-Kind-of-Like-That.html}
+\end{itemize}
+\end{learn}
+
+%=====================================================================
+\section{Ensembling and stacking}\label{sec:ensemble}
+%=====================================================================
+\subsection{Why combining models helps}
+If two models make \emph{different} mistakes, combining them fixes some of each other's errors. The gain depends on
+\textbf{diversity}, not just on each model's accuracy: two copies of the same model add nothing. A useful upper bound
+is the \textbf{oracle} accuracy: the fraction of questions at least one model gets right.
+
+\subsection{Weighted log-probability averaging}
+The simplest combination: for each option $k$,
+\[
+s_k = \log p^{(1)}_k + w \cdot \log p^{(2)}_k ,
+\]
+and pick the option with the largest $s_k$. The weight $w$ is chosen on held-out data, ideally with
+cross-validation \emph{inside} the held-out set (choose $w$ on 4/5 of it, test on the other 1/5, rotate) so the
+reported gain is not just luck from tuning $w$.
+
+\subsection{Stacking}
+\textbf{Stacking} trains a small second-level model (a \emph{meta-learner}) whose inputs are the first-level models'
+outputs. The teammate's stacker fits, for each model, a temperature (calibration) and a per-letter bias, plus
+mixing weights, on the held-out questions, with 5-fold cross-validation to report an honest accuracy. Because it is
+fitted on the 596 held-out questions, it needs every model's predictions on exactly those questions, which is why
+each model must be scored on fold 0 with weights that were \emph{not} trained on fold 0.
+
+\subsection{The text-only tie-breaker}
+The 0.852077 submission adds $0.05\times$ the logits of a text-only model: \textbf{TF-IDF} features (word and
+character n-gram counts, weighted down for very common terms) of the question and options, fed to a
+\textbf{logistic regression}. It sees no image, so it is weak alone, but it can break near-ties using statistical
+patterns in how questions and options are written.
+
+\begin{project}
+\begin{itemize}
+  \item On the 596 held-out questions: 26B alone 0.7768; 26B + fine-tuned Qwen 0.8104 (+3.4); 26B + zero-shot
+        Qwen 0.7701 (no gain). Fine-tuning made Qwen useful as an ensemble partner.
+  \item Plan for the final submission: stack the 31B tiled predictions (0.8406 held-out) with the DoRA Qwen, weight
+        fitted on fold 0, then apply it to both models' test predictions.
+  \item This is also why we avoid distilling the 31B's \emph{test} answers into Qwen: Qwen would agree with the 31B
+        exactly where it matters, and the combination would gain nothing.
+\end{itemize}
+\end{project}
+
+\begin{learn}
+\begin{itemize}
+  \item Wolpert (1992), \emph{Stacked Generalization}, Neural Networks 5(2).
+  \item Dietterich (2000), \emph{Ensemble Methods in Machine Learning}:
+        \url{https://link.springer.com/chapter/10.1007/3-540-45014-9_1}
+  \item Kaggle ensembling guide (MLWave): \url{https://mlwave.com/kaggle-ensembling-guide/}
+  \item scikit-learn, \emph{TF-IDF} and \emph{Logistic regression}:
+        \url{https://scikit-learn.org/stable/modules/feature_extraction.html\#tfidf-term-weighting},
+        \url{https://scikit-learn.org/stable/modules/linear_model.html\#logistic-regression}
+\end{itemize}
+\end{learn}
+
+%=====================================================================
+\section{Embeddings, retrieval and RAG}\label{sec:retrieval}
+%=====================================================================
+\subsection{Embeddings and cosine similarity}
+An \textbf{embedding model} turns an image or a text into a vector such that similar meaning gives nearby vectors.
+Similarity is measured with the \textbf{cosine similarity}
+\[
+\cos(u,v) = \frac{u\cdot v}{\lVert u\rVert\,\lVert v\rVert},
+\]
+which is 1 for identical directions and about 0 for unrelated ones. If vectors are normalised to length 1, cosine
+similarity is just the dot product (``inner product'').
+
+\subsection{Vector search with FAISS}
+To find the passages most similar to a query among 315{,}000, comparing against every one is feasible but slow;
+\textbf{FAISS} is a library for fast (exact or approximate) nearest-neighbour search over millions of vectors. Our
+bundle's index stores 1024-dimensional \textbf{BGE-M3} vectors in 16-bit (``QT\_fp16''), normalised, searched by
+inner product.
+
+\subsection{Retrieval-augmented generation (RAG)}
+A model can only use the knowledge in its weights. \textbf{RAG} looks up relevant text first (Wikipedia, Banglapedia
+passages) and puts it in the prompt, so the model can read the facts it needs. It helps knowledge questions (dates,
+people, places) but not recognition questions, and irrelevant passages can mislead the model. It also makes prompts
+longer: each 260-word passage adds hundreds of tokens, so training and inference slow down. If a model will be used
+with retrieved passages, it is best trained with them too, so the prompt format matches.
+
+\begin{project}
+\begin{itemize}
+  \item \textbf{Image retrieval} (SigLIP2 embeddings, nearest training images): weight 0 in the ensemble; the
+        nearest training question's answer was among the current options in only 17\% of cases, and right in 49\%
+        of those. Not useful here.
+  \item \textbf{Text RAG} (BGE-M3 + FAISS over the bundle's \texttt{text\_rag}): planned. Cheapest first test:
+        score the held-out questions with the trained adapter with and without one retrieved passage.
+  \item Of the 35 questions the 31B still got wrong after tiling, roughly 19 were Bangladesh-specific
+        \emph{recognition} (nets, fruits, tools, games, buildings), 7--12 \emph{knowledge}, and 4 OCR (reading text
+        in the image). RAG can only help the knowledge group.
+\end{itemize}
+\end{project}
+
+\begin{learn}
+\begin{itemize}
+  \item Lewis et al., \emph{Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks}: \url{https://arxiv.org/abs/2005.11401}
+  \item Karpukhin et al., \emph{Dense Passage Retrieval}: \url{https://arxiv.org/abs/2004.04906}
+  \item Chen et al., \emph{BGE M3-Embedding}: \url{https://arxiv.org/abs/2402.03216}
+  \item Johnson, Douze, Jégou, \emph{Billion-scale similarity search with GPUs} (FAISS): \url{https://arxiv.org/abs/1702.08734};
+        FAISS wiki: \url{https://github.com/facebookresearch/faiss/wiki}
+  \item Pinecone, \emph{Retrieval Augmented Generation} learning centre: \url{https://www.pinecone.io/learn/retrieval-augmented-generation/}
+\end{itemize}
+\end{learn}
+
+%=====================================================================
+\section{Engineering under constraints}\label{sec:engineering}
+%=====================================================================
+\begin{itemize}
+  \item \textbf{Time budgets.} Every inference notebook measures seconds per question and plans the rest of the run
+        to fit (e.g.\ how many questions can get tiles). Stage 2 allows about 4.1~s per question.
+  \item \textbf{Offline execution.} Models and adapters are uploaded as Kaggle datasets and loaded with Internet off
+        (\texttt{MODEL\_SOURCE="kaggle"}).
+  \item \textbf{Resumability.} Scores are appended to files as they are computed, so a restarted notebook skips work
+        already done.
+  \item \textbf{GPU kernels.} Fast operations are implemented as \emph{kernels} (CUDA, Triton). A buggy or
+        mismatched kernel produces errors such as ``illegal memory access'' that have nothing to do with the
+        model's maths. Fallback implementations in plain PyTorch are slower but safe.
+  \item \textbf{Throughput maths.} Training time $\approx$ questions per epoch $\times$ epochs $\times$ seconds per
+        question. On the 3080: $4{,}780 \times 3.5\text{~s} \approx 4.6$~h per epoch.
+\end{itemize}
+
+\begin{learn}
+\begin{itemize}
+  \item Hugging Face, \emph{Methods and tools for efficient training on a single GPU}:
+        \url{https://huggingface.co/docs/transformers/perf_train_gpu_one}
+  \item Stas Bekman, \emph{Machine Learning Engineering Open Book}: \url{https://github.com/stas00/ml-engineering}
+  \item OpenAI, \emph{Introducing Triton}: \url{https://openai.com/index/triton/}
+\end{itemize}
+\end{learn}
+
+%=====================================================================
+\section{Summary: our results so far}\label{sec:results}
+%=====================================================================
+\begin{longtable}{p{7.3cm}p{2.3cm}p{5.2cm}}
+\toprule
+What & Score & Where measured \\
+\midrule
+\endhead
+31B, 560 image tokens & 0.843 & 300 held-out \\
+31B + 4 tiles at 280 (all questions) & 0.883 & 300 held-out \\
+31B cascade (tiles on the least-confident 20\%) & 0.883 & 300 held-out \\
+31B at 280 only & 0.813 & 300 held-out \\
+Qwen3.5-9B zero-shot & 0.68 / 0.6275 & 300 / 596 held-out \\
+Qwen3.5-9B LoRA (teammate), epochs 1/2/3 & 0.7013 / 0.7215 / 0.7315 & 596 held-out (fold 0) \\
+Gemma 26B-A4B zero-shot & 0.7768 & 596 held-out \\
+26B + fine-tuned Qwen (stacker) & 0.8104 & 596 held-out, cross-validated \\
+31B tiled pipeline (teammate) & 0.8406 & 596 held-out \\
+5$\times$ KV-cached tiled TTA + text tie-break & 0.849544 & Kaggle leaderboard \\
+same, logit averaging & 0.852077 & Kaggle leaderboard \\
+best team submission & 0.866767 & Kaggle leaderboard \\
+Qwen3.5-9B DoRA + teacher + external data (3080) & running & 596 held-out \\
+\bottomrule
+\end{longtable}
+
+\paragraph{The big lessons.}
+\begin{enumerate}
+  \item Seeing the image better (tiling) was the largest single gain for the 31B.
+  \item Spending expensive compute only where the model is unsure (cascade) keeps most of the gain at a fraction of
+        the cost.
+  \item A small fine-tuned model is valuable mainly as a \emph{diverse} ensemble partner for the big one.
+  \item Honest evaluation (shared folds, FRESH questions, McNemar, leak guards) is what lets us trust any of these
+        numbers.
+\end{enumerate}
+
+%=====================================================================
+\section*{Glossary}
+%=====================================================================
+\begin{description}[style=nextline,leftmargin=0.5cm]
+  \item[Adapter] Small set of new trainable weights (LoRA/DoRA) added to a frozen model.
+  \item[Activation] An intermediate result inside the network for a given input.
+  \item[Epoch] One pass over the training data.
+  \item[Held-out / validation set] Labelled questions kept out of training, used to measure generalisation.
+  \item[Logit] Raw score before softmax.
+  \item[Margin] Difference between the top two scores; a confidence measure.
+  \item[Overfitting] Doing well on training data but worse on new data.
+  \item[Quantisation] Storing numbers with fewer bits (e.g.\ 4-bit NF4).
+  \item[Temperature] Divisor of logits that softens ($T>1$) or sharpens ($T<1$) probabilities.
+  \item[Token] Unit of text (or image patch) the model reads.
+  \item[TTA] Test-time augmentation: predict on several variants of an input and combine.
+\end{description}
+
+\end{document}
