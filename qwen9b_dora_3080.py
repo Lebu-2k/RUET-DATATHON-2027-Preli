@@ -421,7 +421,11 @@ def main():
         from transformers import BitsAndBytesConfig
         kw["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=DT,
-            llm_int8_skip_modules=["visual", "vision_tower", "vision_model", "multi_modal_projector", "lm_head"])
+            # keep the vision tower, projector and output layer unquantized. Newer transformers match these names
+            # from the start of the module path ("model.visual..." does not match "visual"), hence the ".*" forms.
+            llm_int8_skip_modules=["visual", "vision_tower", "vision_model", "multi_modal_projector", "lm_head",
+                                   ".*visual", ".*vision_tower", ".*vision_model", ".*multi_modal_projector",
+                                   ".*lm_head"])
     model = None
     for name in ("AutoModelForImageTextToText", "AutoModelForMultimodalLM"):
         cls = getattr(transformers, name, None)
@@ -442,6 +446,9 @@ def main():
         assert ids, f"letter {L} is not a single token"
         letter_ids.append(sorted(ids))
     model.config.use_cache = False
+    q_vis = [n for n, m in model.named_modules() if "visual" in n and type(m).__name__.startswith("Linear4bit")]
+    if q_vis:
+        print(f"[warn] {len(q_vis)} vision layers were quantized to 4-bit (e.g. {q_vis[0]})", flush=True)
     print(f"[load] {args.model_id} in {time.time() - t_load:.0f}s | footprint "
           f"{model.get_memory_footprint() / 2**30:.2f} GB | letter ids {letter_ids}", flush=True)
 
