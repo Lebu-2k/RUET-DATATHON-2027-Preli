@@ -65,21 +65,105 @@ def norm(s):
     return re.sub(r"\s+", " ", s).strip()
 
 
-def load_rows(path, image_root):
+def _first(r, keys):
+    for k in keys:
+        if r.get(k) not in (None, "", []):
+            return r[k]
+    return None
+
+
+def _answer_index(a, opts):
+    """Answer given as a letter ("C"), a 0-based index (2) or the option text itself."""
+    if a is None:
+        return None
+    if isinstance(a, (int, np.integer)) and not isinstance(a, bool):
+        return int(a) if 0 <= a < len(opts) else None
+    a = norm(a)
+    if len(a) == 1 and a.upper() in LETTERS:
+        return LETTERS.index(a.upper())
+    if a.isdigit():
+        return int(a) if int(a) < len(opts) else None
+    return opts.index(a) if a in opts else None
+
+
+def _find_image(img, image_root):
+    """Use the path as given, else look for the same file name under image_root (fixes paths from another machine)."""
+    if not img:
+        return None
+    img = str(img).replace("\\", "/")
+    cands = [img] if os.path.isabs(img) else [os.path.join(image_root, img)]
+    base = os.path.basename(img)
+    cands += [os.path.join(image_root, base), os.path.join(image_root, "images", base)]
+    for c in cands:
+        if os.path.exists(c):
+            return c
+    return cands[0]
+
+
+def load_rows(path, image_root, prefix=""):
+    """Competition .jsonl; also accepts other field names (question/options/choices, answer as letter, index or text)."""
     rows = []
     with open(path, encoding="utf-8") as fh:
-        for line in fh:
+        for n, line in enumerate(fh):
             if not line.strip():
                 continue
             r = json.loads(line)
-            r["q"] = norm(r["question_bn"])
-            r["opts"] = [norm(x) for x in r["options_bn"]]
-            a = r.get("answer")
-            r["y"] = LETTERS.index(a) if isinstance(a, str) and a in LETTERS else None
-            img = r.get("image") or r.get("image_path")
-            r["img_path"] = img if os.path.isabs(img) else os.path.join(image_root, img)
+            opts = _first(r, ["options_bn", "options", "choices", "options_list"])
+            if isinstance(opts, str):
+                opts = json.loads(opts) if opts.strip().startswith("[") else [o for o in opts.split("\n") if o.strip()]
+            if isinstance(opts, dict):
+                opts = [opts[k] for k in sorted(opts)]
+            r["opts"] = [re.sub(r"^\(?[A-Ea-e][\).:]\s+", "", norm(x)) for x in (opts or [])]
+            r["q"] = norm(_first(r, ["question_bn", "question", "q"]) or "")
+            r["y"] = _answer_index(_first(r, ["answer", "answer_letter", "label", "answer_idx", "answer_index",
+                                             "correct", "answer_bn"]), r["opts"])
+            r["id"] = prefix + str(_first(r, ["id", "qid", "question_id"]) or f"row{n}")
+            r["img_path"] = _find_image(_first(r, ["image", "image_path", "img", "image_file", "file_name"]), image_root)
             rows.append(r)
     return rows
+
+
+def dhash(path, size=8):
+    from PIL import Image
+    with Image.open(path) as im:
+        im.draft("L", (64, 64))  # fast JPEG decode at low resolution
+        g = im.convert("L").resize((size + 1, size), Image.BILINEAR)
+    a = np.asarray(g, dtype=np.int16)
+    bits = (a[:, 1:] > a[:, :-1]).flatten()
+    return int("".join("1" if b else "0" for b in bits), 2)
+
+
+def drop_leaks(extra, comp_rows, max_bits=6):
+    """Drop extra questions whose image looks like a competition image (dHash within max_bits) or whose question
+    text equals a competition question: they would leak held-out/test content into training."""
+    from concurrent.futures import ThreadPoolExecutor as TPE
+
+    def safe(p):
+        try:
+            return dhash(p)
+        except Exception:
+            return None
+    with TPE(8) as pool:
+        ch = [h for h in pool.map(safe, [r["img_path"] for r in comp_rows]) if h is not None]
+        eh = list(pool.map(safe, [r["img_path"] for r in extra]))
+    C = np.array(ch, dtype=np.uint64)
+    comp_q = {r["q"] for r in comp_rows}
+    keep, n_img, n_q, n_missing = [], 0, 0, 0
+    for r, h in zip(extra, eh):
+        if h is None:
+            n_missing += 1
+            continue
+        x = np.bitwise_xor(C, np.uint64(h))
+        dist = np.unpackbits(x.view(np.uint8).reshape(-1, 8), axis=1).sum(1) if len(C) else np.array([99])
+        if dist.min() <= max_bits:
+            n_img += 1
+        elif r["q"] in comp_q:
+            n_q += 1
+        else:
+            keep.append(r)
+    print(f"[extra] leak guard: dropped {n_img} with a near-identical competition image, {n_q} with an identical "
+          f"competition question, {n_missing} with a missing/unreadable image; kept {len(keep)}", flush=True)
+    return keep
 
 
 def folds_for(rows, k=5, seed=42):
@@ -119,14 +203,32 @@ def build_prompt(q, opts, perm, key):
     return p["system"], p["user"].format(q=q, opts=block)
 
 
-def load_teacher(paths, temperature):
+def load_teacher(specs, default_T, labels):
+    """specs: "file.npz" or "file.npz:T" or "file.npz:auto" (T fitted to the labels the file covers).
+    Later files win where they overlap."""
     out = {}
-    for p in paths:
-        z = np.load(p, allow_pickle=False)
-        P = z["probs"].mean(1).astype(np.float64) + 1e-12
-        P = P ** (1.0 / temperature)
+    for spec in specs:
+        path, _, t = spec.rpartition(":") if re.search(r":(auto|[0-9.]+)$", spec) else (spec, "", "")
+        z = np.load(path, allow_pickle=False)
+        P0 = z["probs"].mean(1).astype(np.float64) + 1e-12
+        P0 /= P0.sum(1, keepdims=True)
+        ids = list(map(str, z["ids"]))
+        if t == "auto":
+            have = [k for k, i in enumerate(ids) if labels.get(i) is not None]
+            y = np.array([labels[ids[k]] for k in have])
+            grid = np.exp(np.linspace(np.log(0.5), np.log(20), 60))
+
+            def nll(T):
+                Q = P0[have] ** (1 / T)
+                Q /= Q.sum(1, keepdims=True)
+                return -np.log(Q[np.arange(len(y)), y]).mean()
+            T = float(min(grid, key=nll))
+        else:
+            T = float(t) if t else default_T
+        P = P0 ** (1.0 / T)
         P /= P.sum(1, keepdims=True)
-        out.update(dict(zip(map(str, z["ids"]), P)))
+        print(f"[teacher] {os.path.basename(path)}: {len(ids)} questions, T={T:.2f}", flush=True)
+        out.update(dict(zip(ids, P)))
     return out
 
 
@@ -164,11 +266,14 @@ def main():
     ap.add_argument("--weight_decay", type=float, default=0.0)
     ap.add_argument("--label_smoothing", type=float, default=0.05)
     ap.add_argument("--max_pixels", type=int, default=401_408, help="teammate: 401408; try 655360 on a 12 GB card")
-    ap.add_argument("--teacher_npz", default="", help="comma-separated 26B train runs (.npz) for distillation")
+    ap.add_argument("--teacher_npz", default="", help="comma-separated teacher runs (.npz), each optionally :T or "
+                    ":auto (fit T on its labelled questions); later files win where they overlap")
     ap.add_argument("--teacher_T", type=float, default=4.43)
     ap.add_argument("--kd_alpha", type=float, default=0.3)
     ap.add_argument("--extra_jsonl", default="", help="extra 5-option training questions (never evaluated on)")
     ap.add_argument("--extra_image_root", default="", help="folder that relative image paths in --extra_jsonl use")
+    ap.add_argument("--leak_guard", type=int, default=1, help="drop extra questions that match competition images/questions")
+    ap.add_argument("--extra_max", type=int, default=0, help="use at most this many extra questions (random subset)")
     ap.add_argument("--adapter", default="", help="adapter folder to start from / to score (--mode score)")
     ap.add_argument("--score_splits", default="holdout,test", help="--mode score: which to score")
     ap.add_argument("--eval_rev", type=int, default=1, help="also score with reversed option order (2-view)")
@@ -214,19 +319,36 @@ def main():
     fit_rows = [r for r, f in zip(train_rows, fold) if f != args.holdout_fold] if args.mode == "holdout" else train_rows
     extra = []
     if args.extra_jsonl:
-        extra = load_rows(args.extra_jsonl, args.extra_image_root or os.path.dirname(os.path.abspath(args.extra_jsonl)))
+        extra = load_rows(args.extra_jsonl, args.extra_image_root or os.path.dirname(os.path.abspath(args.extra_jsonl)),
+                          prefix="ext_")
+        bad_shape = sum(r["y"] is None or len(r["opts"]) != 5 for r in extra)
         extra = [r for r in extra if r["y"] is not None and len(r["opts"]) == 5]
-        print(f"[data] + {len(extra)} extra training questions from {args.extra_jsonl}", flush=True)
+        print(f"[extra] {len(extra)} usable questions in {args.extra_jsonl} ({bad_shape} skipped: not 5 options or no "
+              f"recognisable answer)", flush=True)
+        if extra:
+            r0 = extra[0]
+            print(f"[extra] first: {r0['q'][:80]} | options {r0['opts']} | answer {LETTERS[r0['y']]} | {r0['img_path']}",
+                  flush=True)
+        if args.leak_guard and extra:
+            extra = drop_leaks(extra, train_rows + test_rows)
+        if args.extra_max:
+            extra = [extra[i] for i in np.random.default_rng(1).permutation(len(extra))[:args.extra_max]]
+        print(f"[data] + {len(extra)} extra training questions", flush=True)
         fit_rows = fit_rows[:args.limit_train or None] + extra
     elif args.limit_train:
         fit_rows = fit_rows[:args.limit_train]
     if args.limit_eval:
         hold_rows, test_rows = hold_rows[:args.limit_eval], test_rows[:args.limit_eval]
-    teacher = load_teacher([p for p in args.teacher_npz.split(",") if p], args.teacher_T) if args.teacher_npz else {}
+    labels = {r["id"]: r["y"] for r in train_rows}
+    teacher = load_teacher([p for p in args.teacher_npz.split(",") if p], args.teacher_T, labels) if args.teacher_npz else {}
     kd_alpha = args.kd_alpha if teacher else 0.0
     if teacher:
-        print(f"[teacher] {len(teacher)} soft targets (T={args.teacher_T}), cover "
-              f"{np.mean([r['id'] in teacher for r in fit_rows]):.1%} of training questions, weight {kd_alpha}", flush=True)
+        cover = np.mean([r["id"] in teacher for r in fit_rows])
+        print(f"[teacher] soft targets cover {cover:.1%} of the training questions, weight {kd_alpha}", flush=True)
+        if cover < 0.5:
+            print("[teacher] WARNING: the teacher file(s) cover under half of the questions being trained on. A teacher "
+                  "needs predictions for the TRAINING questions (in holdout mode: folds other than the held-out one).",
+                  flush=True)
     print(f"[data] mode={args.mode} | train {len(fit_rows)} | held-out fold {args.holdout_fold}: {len(hold_rows)} "
           f"| test {len(test_rows)} | epochs {args.epochs}", flush=True)
 
