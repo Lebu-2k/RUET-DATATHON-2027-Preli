@@ -721,6 +721,7 @@ def main():
     def save_ckpt(epoch, j, stats=None):
         """Crash-safe: each file is written to .tmp first, the previous copy is kept as .prev."""
         if not all(torch.isfinite(p_).all() for p_ in trainable):
+            clear_inflight()
             raise SystemExit("[error] the adapter weights contain NaN/inf: NOT saving. Restart the same command (it "
                              "resumes from the last good checkpoint), or add --rollback_epoch N.")
         os.makedirs(ckpt_dir, exist_ok=True)
@@ -739,6 +740,7 @@ def main():
     def on_signal(signum, frame):
         stop["n"] += 1
         if stop["n"] >= 2:
+            clear_inflight()
             raise KeyboardInterrupt("second stop request: quitting without saving")
         stop["req"] = True
         print("\n[stop] request received: finishing the current step, then saving and exiting "
@@ -756,8 +758,43 @@ def main():
         return stop["req"]
 
     def exit_saved(where):
+        clear_inflight()
         print(f"[stop] saved at {where}. Run the same command again to continue from here.", flush=True)
         raise SystemExit(0)
+
+    # ---------------- crash guard: remember the question being trained on; if the process dies on it (GPU fault,
+    # power loss), the next run skips that question instead of crashing on it again
+    inflight_file = os.path.join(args.work_dir, f"inflight_{tag}.json")
+    skip_file = os.path.join(args.work_dir, f"skip_ids_{tag}.txt")
+    if os.path.exists(inflight_file):
+        try:
+            bad = json.load(open(inflight_file))
+            with open(skip_file, "a", encoding="utf-8") as fh:
+                fh.write(bad["id"] + "\n")
+            print(f"[crash-guard] the previous run died while training on {bad['id']} (epoch {bad['epoch']}, question "
+                  f"{bad['j'] + 1}, {bad['ntok']} tokens, image {bad['img']} {bad['size']}): it will be skipped",
+                  flush=True)
+        except Exception as e:
+            print(f"[crash-guard] could not read {inflight_file}: {e}", flush=True)
+        os.remove(inflight_file)
+    skip_ids = set(open(skip_file, encoding="utf-8").read().split()) if os.path.exists(skip_file) else set()
+    if skip_ids:
+        print(f"[crash-guard] skipping {len(skip_ids)} question(s) listed in {skip_file}: {sorted(skip_ids)[:10]}",
+              flush=True)
+        if len(skip_ids) >= 3:
+            print("[crash-guard] crashes keep happening on different questions, so it is probably not one bad "
+                  "question: try --linear_kernel torch", flush=True)
+
+    def mark_inflight(epoch, j, row, x):
+        with open(inflight_file + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump({"id": row["id"], "epoch": epoch + 1, "j": j, "ntok": int(x["input_ids"].shape[1]),
+                       "img": os.path.basename(str(row["img_path"])),
+                       "size": list(x["image_grid_thw"][0].tolist()) if "image_grid_thw" in x else None}, fh)
+        os.replace(inflight_file + ".tmp", inflight_file)
+
+    def clear_inflight():
+        if os.path.exists(inflight_file):
+            os.remove(inflight_file)
 
     # ---------------- training
     model.train()
@@ -786,6 +823,11 @@ def main():
                 skipped += 1
                 print(f"[warn] skip {row['id']}: {err}", flush=True)
                 continue
+            if row["id"] in skip_ids:
+                skipped += 1
+                print(f"[crash-guard] skipping {row['id']}", flush=True)
+                continue
+            mark_inflight(epoch, j, row, x)
             try:
                 logp = torch.log_softmax(letter_logits(to_dev(x)), 0)
                 target = perm.index(row["y"])  # slot that shows the correct option
@@ -798,6 +840,7 @@ def main():
                     n_nonfinite += 1
                     print(f"[warn] non-finite loss on {row['id']}: question skipped ({n_nonfinite} so far)", flush=True)
                     if bad_streak >= 20:
+                        clear_inflight()
                         raise SystemExit("[error] 20 non-finite losses in a row: training became unstable. Restart "
                                          "the same command (last good checkpoint) or add --rollback_epoch N.")
                     continue
@@ -813,6 +856,7 @@ def main():
                 print(f"[warn] out of memory on {row['id']} ({x['input_ids'].shape[1]} tokens): skipped. "
                       "If this repeats, lower --max_pixels.", flush=True)
                 if skipped > 25:
+                    clear_inflight()
                     raise SystemExit("more than 25 questions failed: stopping")
                 continue
             last = j == len(jobs) - 1
@@ -838,6 +882,7 @@ def main():
                       f"{run_loss / max(1, n_seen):.3f} | train acc {run_acc / max(1, n_seen):.3f} | lr "
                       f"{sched.get_last_lr()[0]:.2e} | {spe:.2f} s/question | epoch ETA "
                       f"{(len(jobs) - j - 1) * spe / 60:.0f} min{mem}", flush=True)
+        clear_inflight()  # training part of the epoch finished normally
         st_end = stats()
         entry = dict(epoch=epoch + 1, train_loss=round(run_loss / max(1, n_seen), 4),
                      train_acc=round(run_acc / max(1, n_seen), 4), skipped=skipped,
