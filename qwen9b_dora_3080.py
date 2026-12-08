@@ -629,30 +629,76 @@ def main():
     total_steps = steps_per_epoch * args.epochs
     opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=args.weight_decay)
 
+    rewarm = {"from": None}  # set after a resume with a lost optimizer state: ramp the LR back up over 10 steps
+
     def lr_lambda(s):
         if s < args.warmup:
-            return (s + 1) / args.warmup
-        prog = (s - args.warmup) / max(1, total_steps - args.warmup)
-        return 0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, prog)))
+            f = (s + 1) / args.warmup
+        else:
+            prog = (s - args.warmup) / max(1, total_steps - args.warmup)
+            f = 0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, prog)))
+        if rewarm["from"] is not None and s >= rewarm["from"]:
+            f *= min(1.0, (s - rewarm["from"] + 1) / 10)
+        return f
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
     ckpt_dir = os.path.join(args.work_dir, f"ckpt_{tag}")
     state_file = os.path.join(ckpt_dir, "state.json")
     start_epoch, start_j, history = 0, 0, []
+    def try_load(name):
+        """Load a checkpoint file, falling back to the previous copy; None if both are missing or damaged."""
+        for f in (name, name + ".prev"):
+            path = os.path.join(ckpt_dir, f)
+            if os.path.exists(path):
+                try:
+                    return torch.load(path, map_location="cpu")
+                except Exception as e:
+                    print(f"[resume] {f} is damaged ({str(e).splitlines()[0][:80]}); trying an older copy", flush=True)
+        return None
+
     if os.path.exists(state_file):
         st = json.load(open(state_file))
-        set_peft_model_state_dict(model, torch.load(os.path.join(ckpt_dir, "adapter.pt"), map_location="cpu"))
-        opt.load_state_dict(torch.load(os.path.join(ckpt_dir, "optim.pt"), map_location="cpu"))
-        sched.load_state_dict(st["sched"])
         start_epoch, start_j, history = st["epoch"], st["j"], st["history"]
-        print(f"[resume] epoch {start_epoch + 1}, from question {start_j}", flush=True)
+        ad = try_load("adapter.pt")
+        if ad is None:  # fall back to the adapter saved at the end of the last finished epoch
+            ep_dir = os.path.join(args.work_dir, f"adapter_{tag}_e{start_epoch}")
+            if start_epoch == 0 or not os.path.isdir(ep_dir):
+                raise SystemExit("no usable checkpoint: delete " + ckpt_dir + " to start again")
+            from safetensors.torch import load_file
+            ad = {k.replace(".default", ""): v for k, v in load_file(os.path.join(ep_dir, "adapter_model.safetensors")).items()}
+            print(f"[resume] using the end-of-epoch adapter {ep_dir}; epoch {start_epoch + 1} restarts", flush=True)
+            start_j = 0
+        set_peft_model_state_dict(model, ad)
+        k_steps = start_epoch * steps_per_epoch + start_j // args.accum
+        osd = try_load("optim.pt")
+        if osd is not None:
+            opt.load_state_dict(osd)
+        else:
+            rewarm["from"] = k_steps
+            print("[resume] optimizer state lost: continuing with a fresh one (LR ramps back up over 10 steps)",
+                  flush=True)
+        sched.last_epoch = k_steps - 1
+        sched.step()  # sets the learning rate for step k_steps
+        print(f"[resume] epoch {start_epoch + 1}, from question {start_j} | lr {sched.get_last_lr()[0]:.2e}", flush=True)
+
+    def atomic_save(obj, name):
+        path = os.path.join(ckpt_dir, name)
+        torch.save(obj, path + ".tmp")
+        with open(path + ".tmp", "rb") as fh:
+            os.fsync(fh.fileno())
+        if os.path.exists(path):
+            os.replace(path, path + ".prev")
+        os.replace(path + ".tmp", path)
 
     def save_ckpt(epoch, j):
+        """Crash-safe: each file is written to .tmp first, the previous copy is kept as .prev."""
         os.makedirs(ckpt_dir, exist_ok=True)
-        torch.save(get_peft_model_state_dict(model), os.path.join(ckpt_dir, "adapter.pt"))
-        torch.save(opt.state_dict(), os.path.join(ckpt_dir, "optim.pt"))
-        json.dump({"epoch": epoch, "j": j, "sched": sched.state_dict(), "history": history},
-                  open(state_file + ".tmp", "w"))
+        atomic_save(get_peft_model_state_dict(model), "adapter.pt")
+        atomic_save(opt.state_dict(), "optim.pt")
+        with open(state_file + ".tmp", "w") as fh:
+            json.dump({"epoch": epoch, "j": j, "sched": sched.state_dict(), "history": history}, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(state_file + ".tmp", state_file)
 
     # ---------------- training
