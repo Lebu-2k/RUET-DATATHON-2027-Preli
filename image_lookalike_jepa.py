@@ -364,7 +364,8 @@ class Emb:
 
     def __init__(self, args, rows, need_siglip_text, dev, dtype):
         os.makedirs(args.work_dir, exist_ok=True)
-        self.img = Cache(os.path.join(args.work_dir, "emb_img_siglip.npz"))
+        gname = "emb_img_siglip.npz" if args.grid == 4 else f"emb_img_siglip_g{args.grid}.npz"  # grid size is baked in
+        self.img = Cache(os.path.join(args.work_dir, gname))
         self.txt = Cache(os.path.join(args.work_dir, "emb_txt_bge.npz"))
         self.stx = Cache(os.path.join(args.work_dir, "emb_txt_siglip.npz"))
         ik = list(dict.fromkeys(r["ikey"] for r in rows))
@@ -783,7 +784,7 @@ def predictor(args, E, train, test, extra, dev):
         torch.manual_seed(seed)
         D = tensors(rows)
         n, n_vis = len(rows), 1 + grid.shape[1]
-        model = make_predictor(pooled.shape[1], T.shape[1], n_vis, args.pred_dim, args.pred_layers, 8,
+        model = make_predictor(pooled.shape[1], T.shape[1], n_vis, args.pred_dim, args.pred_layers, args.pred_heads,
                                args.pred_dropout).to(dev)
         y_params = list(model.yhead.parameters())
         rest = [p for nme, p in model.named_parameters() if not nme.startswith("yhead")]
@@ -793,6 +794,9 @@ def predictor(args, E, train, test, extra, dev):
         warm = max(1, steps // 20)
         sched = torch.optim.lr_scheduler.LambdaLR(
             opt, lambda s: min(1, (s + 1) / warm) * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * min(1, s / steps)))))
+        if seed == 0:
+            print(f"[predictor] {args.pred_size}: {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M parameters, "
+                  f"dim {args.pred_dim}, {args.pred_layers} layers, lr {args.pred_lr}", flush=True)
         g = torch.Generator(device="cpu").manual_seed(seed)
         for ep in range(args.pred_epochs):
             perm = torch.randperm(n, generator=g).to(dev)
@@ -836,13 +840,13 @@ def predictor(args, E, train, test, extra, dev):
             if scope == "holdout":
                 print(f"[predictor] seed {s}: held-out accuracy {acc(LP[-1], queries):.4f}", flush=True)
             else:
-                torch.save(model.state_dict(), os.path.join(args.work_dir, f"answer_predictor_seed{s}.pt"))
+                torch.save(model.state_dict(), os.path.join(args.work_dir, f"{args.pred_key}_seed{s}.pt"))
         P = softmax(np.mean(LP, 0))
         msg = f"[predictor] {scope}: trained on {len(comp_fit)} competition (x{args.comp_weight}) + {len(extra)} extra"
         if scope == "holdout":
             msg += f" | held-out accuracy, {args.pred_seeds} seeds averaged: {acc(P, queries):.4f}"
         print(msg + f" ({time.time() - t0:.0f}s)", flush=True)
-        write_run(args, "siglip2-jepa", split, queries, P, dict(scope=scope, epochs=args.pred_epochs,
+        write_run(args, args.pred_key, split, queries, P, dict(scope=scope, epochs=args.pred_epochs,
                                                                seeds=args.pred_seeds, n_extra=len(extra)))
 
 
@@ -861,6 +865,13 @@ def zeroshot(args, E, train, test):
 
 
 # %% Run
+PRED_SIZES = {  # answer predictor presets
+    "small": dict(dim=512, layers=3, heads=8, dropout=0.10, lr=3e-4),
+    "base": dict(dim=768, layers=6, heads=12, dropout=0.10, lr=2e-4),
+    "large": dict(dim=1024, layers=8, heads=16, dropout=0.15, lr=1.5e-4),
+}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--data_dir", required=True)
@@ -899,15 +910,27 @@ def main(argv=None):
     ap.add_argument("--pred_epochs", type=int, default=30)
     ap.add_argument("--pred_seeds", type=int, default=3)
     ap.add_argument("--pred_bs", type=int, default=256)
-    ap.add_argument("--pred_lr", type=float, default=3e-4)
+    ap.add_argument("--pred_lr", type=float, default=0, help="0 = the preset's")
     ap.add_argument("--y_lr_mult", type=float, default=0.05, help="slower learning for the answer-side head (paper: x0.05)")
-    ap.add_argument("--pred_dim", type=int, default=512)
-    ap.add_argument("--pred_layers", type=int, default=3)
-    ap.add_argument("--pred_dropout", type=float, default=0.1)
+    ap.add_argument("--pred_size", default="small", choices=list(PRED_SIZES),
+                    help="small ~10M, base ~45M, large ~105M trainable parameters (sets dim/layers/heads/dropout/lr)")
+    ap.add_argument("--pred_dim", type=int, default=0, help="override the preset")
+    ap.add_argument("--pred_layers", type=int, default=0, help="override the preset")
+    ap.add_argument("--pred_heads", type=int, default=0, help="override the preset")
+    ap.add_argument("--pred_dropout", type=float, default=-1, help="-1 = the preset's")
     ap.add_argument("--token_drop", type=float, default=0.15)
     ap.add_argument("--infonce", type=float, default=0.5)
     ap.add_argument("--comp_weight", type=int, default=2, help="competition questions count this many times")
     args = ap.parse_args(argv)
+    pre = PRED_SIZES[args.pred_size]
+    for k in ("dim", "layers", "heads", "lr"):
+        if not getattr(args, "pred_" + k):
+            setattr(args, "pred_" + k, pre[k])
+    if args.pred_dim % args.pred_heads:
+        raise SystemExit(f"--pred_dim {args.pred_dim} must be divisible by the number of heads ({args.pred_heads})")
+    if args.pred_dropout < 0:
+        args.pred_dropout = pre["dropout"]
+    args.pred_key = "siglip2-jepa" + ("" if args.pred_size == "small" else "-" + args.pred_size)
 
     import torch
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
