@@ -313,6 +313,9 @@ def main():
     ap.add_argument("--embed_on_cpu", default="auto", choices=["auto", "1", "0"],
                     help="keep the input embedding table in CPU RAM (auto: if the GPU has < 14 GB)")
     ap.add_argument("--ckpt_minutes", type=float, default=30)
+    ap.add_argument("--rollback_epoch", type=int, default=0,
+                    help="resume from the adapter saved at the end of this epoch (restarts the next epoch from "
+                         "question 0 with a fresh optimizer); use if the mid-epoch checkpoint is suspect")
     ap.add_argument("--linear_kernel", default="pip", choices=["pip", "hub", "torch"],
                     help="kernel for the linear-attention layers: pip (flash-linear-attention package, else PyTorch), "
                          "hub (download from the HF hub), torch (plain PyTorch; slowest, use if the others crash)")
@@ -643,7 +646,8 @@ def main():
             prog = (s - args.warmup) / max(1, total_steps - args.warmup)
             f = 0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, prog)))
         if rewarm["from"] is not None and s >= rewarm["from"]:
-            f *= min(1.0, (s - rewarm["from"] + 1) / 10)
+            n = s - rewarm["from"]
+            f *= 0.0 if n < 10 else min(1.0, (n - 9) / 40)  # 10 steps to rebuild Adam's statistics, then ramp
         return f
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
@@ -666,7 +670,17 @@ def main():
         st = json.load(open(state_file))
         start_epoch, start_j, history = st["epoch"], st["j"], st["history"]
         start_stats = st.get("stats") or {}
-        ad = try_load("adapter.pt")
+
+        def finite(sd):
+            return sd is not None and all(torch.isfinite(v).all() for v in sd.values() if v.is_floating_point())
+
+        used_epoch_adapter = False
+        ad = None if args.rollback_epoch else try_load("adapter.pt")
+        if ad is not None and not finite(ad):
+            print("[resume] the checkpoint's adapter contains NaN/inf values: not using it", flush=True)
+            ad = None
+        if args.rollback_epoch:
+            start_epoch, history = args.rollback_epoch, [h for h in history if h["epoch"] <= args.rollback_epoch]
         if ad is None:  # fall back to the adapter saved at the end of the last finished epoch
             ep_dir = os.path.join(args.work_dir, f"adapter_{tag}_e{start_epoch}")
             if start_epoch == 0 or not os.path.isdir(ep_dir):
@@ -674,18 +688,25 @@ def main():
             from safetensors.torch import load_file
             ad = {k.replace(".default", ""): v for k, v in load_file(os.path.join(ep_dir, "adapter_model.safetensors")).items()}
             print(f"[resume] using the end-of-epoch adapter {ep_dir}; epoch {start_epoch + 1} restarts", flush=True)
-            start_j, start_stats = 0, {}
+            start_j, start_stats, used_epoch_adapter = 0, {}, True
         set_peft_model_state_dict(model, ad)
         k_steps = start_epoch * steps_per_epoch + math.ceil(start_j / args.accum)
-        osd = try_load("optim.pt")
+        osd = None if used_epoch_adapter else try_load("optim.pt")  # optim.pt belongs to the mid-epoch weights
+        if osd is not None and not all(torch.isfinite(t).all() for st_ in osd["state"].values()
+                                       for t in st_.values() if torch.is_tensor(t) and t.is_floating_point()):
+            print("[resume] optimizer state contains NaN/inf: not using it", flush=True)
+            osd = None
         if osd is not None:
             opt.load_state_dict(osd)
         else:
             rewarm["from"] = k_steps
-            print("[resume] optimizer state lost: continuing with a fresh one (LR ramps back up over 10 steps)",
-                  flush=True)
-        sched.last_epoch = k_steps - 1
-        sched.step()  # sets the learning rate for step k_steps
+            print("[resume] fresh optimizer: 10 steps at LR 0 to rebuild its statistics, then the LR ramps back up "
+                  "over 40 steps", flush=True)
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # "scheduler.step() before optimizer.step()": intended here
+            sched.last_epoch = k_steps - 1
+            sched.step()  # sets the learning rate for step k_steps
         print(f"[resume] epoch {start_epoch + 1}, from question {start_j} | lr {sched.get_last_lr()[0]:.2e}", flush=True)
 
     def atomic_save(obj, name):
@@ -699,6 +720,9 @@ def main():
 
     def save_ckpt(epoch, j, stats=None):
         """Crash-safe: each file is written to .tmp first, the previous copy is kept as .prev."""
+        if not all(torch.isfinite(p_).all() for p_ in trainable):
+            raise SystemExit("[error] the adapter weights contain NaN/inf: NOT saving. Restart the same command (it "
+                             "resumes from the last good checkpoint), or add --rollback_epoch N.")
         os.makedirs(ckpt_dir, exist_ok=True)
         atomic_save(get_peft_model_state_dict(model), "adapter.pt")
         atomic_save(opt.state_dict(), "optim.pt")
@@ -749,6 +773,8 @@ def main():
         run_loss, run_acc = ss.get("run_loss", 0.0), ss.get("run_acc", 0.0)
         n_seen, skipped, secs0 = ss.get("n_seen", 0), ss.get("skipped", 0), ss.get("secs", 0.0)
 
+        bad_streak = n_nonfinite = 0
+
         def stats():
             return dict(run_loss=run_loss, run_acc=run_acc, n_seen=n_seen, skipped=skipped,
                         secs=secs0 + time.time() - t0)
@@ -767,6 +793,15 @@ def main():
                 if kd_alpha > 0 and row["id"] in teacher:
                     t = torch.tensor(teacher[row["id"]][list(perm)], dtype=torch.float32, device=logp.device)
                     loss = (1 - kd_alpha) * loss + kd_alpha * torch.sum(t * (torch.log(t) - logp))
+                if not torch.isfinite(loss):
+                    bad_streak += 1
+                    n_nonfinite += 1
+                    print(f"[warn] non-finite loss on {row['id']}: question skipped ({n_nonfinite} so far)", flush=True)
+                    if bad_streak >= 20:
+                        raise SystemExit("[error] 20 non-finite losses in a row: training became unstable. Restart "
+                                         "the same command (last good checkpoint) or add --rollback_epoch N.")
+                    continue
+                bad_streak = 0
                 (loss / args.accum).backward()
                 run_loss += loss.item()
                 run_acc += float(int(torch.argmax(logp.detach())) == target)
@@ -782,8 +817,12 @@ def main():
                 continue
             last = j == len(jobs) - 1
             if (j + 1) % args.accum == 0 or last:
-                torch.nn.utils.clip_grad_norm_(trainable, 1.0)
-                opt.step()
+                gnorm = torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                if torch.isfinite(gnorm):
+                    opt.step()
+                else:
+                    n_nonfinite += 1
+                    print(f"[warn] non-finite gradient at question {j + 1}: update skipped", flush=True)
                 opt.zero_grad(set_to_none=True)
                 sched.step()
                 if not last and stop_requested():
