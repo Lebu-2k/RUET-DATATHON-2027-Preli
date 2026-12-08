@@ -322,6 +322,7 @@ def main():
     ap.add_argument("--log_every", type=int, default=25)
     args = ap.parse_args()
 
+    stop = {"req": False, "n": 0}  # clean-stop request (Ctrl+C / STOP file), see "clean stop" below
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     # Qwen3.5's linear-attention layers: "pip" = the installed flash-linear-attention package (hub download off),
     # "hub" = kernel downloaded from the Hugging Face hub, "torch" = plain PyTorch (slowest, always works)
@@ -591,6 +592,10 @@ def main():
             else:
                 bad[i, k] = True
             secs[i] += time.time() - t1
+            if stop["req"]:
+                print(f"[stop] scoring ({label}) interrupted; it re-runs when you start the same command again",
+                      flush=True)
+                raise SystemExit(0)
             if (j + 1) % 400 == 0:
                 print(f"[score {label}] {j + 1}/{len(jobs)} | {(time.time() - t0) / (j + 1):.2f} s per pass", flush=True)
         model.train()
@@ -644,7 +649,8 @@ def main():
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
     ckpt_dir = os.path.join(args.work_dir, f"ckpt_{tag}")
     state_file = os.path.join(ckpt_dir, "state.json")
-    start_epoch, start_j, history = 0, 0, []
+    start_epoch, start_j, history, start_stats = 0, 0, [], {}
+
     def try_load(name):
         """Load a checkpoint file, falling back to the previous copy; None if both are missing or damaged."""
         for f in (name, name + ".prev"):
@@ -659,6 +665,7 @@ def main():
     if os.path.exists(state_file):
         st = json.load(open(state_file))
         start_epoch, start_j, history = st["epoch"], st["j"], st["history"]
+        start_stats = st.get("stats") or {}
         ad = try_load("adapter.pt")
         if ad is None:  # fall back to the adapter saved at the end of the last finished epoch
             ep_dir = os.path.join(args.work_dir, f"adapter_{tag}_e{start_epoch}")
@@ -667,9 +674,9 @@ def main():
             from safetensors.torch import load_file
             ad = {k.replace(".default", ""): v for k, v in load_file(os.path.join(ep_dir, "adapter_model.safetensors")).items()}
             print(f"[resume] using the end-of-epoch adapter {ep_dir}; epoch {start_epoch + 1} restarts", flush=True)
-            start_j = 0
+            start_j, start_stats = 0, {}
         set_peft_model_state_dict(model, ad)
-        k_steps = start_epoch * steps_per_epoch + start_j // args.accum
+        k_steps = start_epoch * steps_per_epoch + math.ceil(start_j / args.accum)
         osd = try_load("optim.pt")
         if osd is not None:
             opt.load_state_dict(osd)
@@ -690,16 +697,43 @@ def main():
             os.replace(path, path + ".prev")
         os.replace(path + ".tmp", path)
 
-    def save_ckpt(epoch, j):
+    def save_ckpt(epoch, j, stats=None):
         """Crash-safe: each file is written to .tmp first, the previous copy is kept as .prev."""
         os.makedirs(ckpt_dir, exist_ok=True)
         atomic_save(get_peft_model_state_dict(model), "adapter.pt")
         atomic_save(opt.state_dict(), "optim.pt")
         with open(state_file + ".tmp", "w") as fh:
-            json.dump({"epoch": epoch, "j": j, "sched": sched.state_dict(), "history": history}, fh)
+            json.dump({"epoch": epoch, "j": j, "sched": sched.state_dict(), "history": history, "stats": stats or {}}, fh)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(state_file + ".tmp", state_file)
+
+    # ---------------- clean stop: Ctrl+C (or closing the terminal, or a file named STOP in --work_dir)
+    import signal
+    stop_file = os.path.join(args.work_dir, "STOP")
+
+    def on_signal(signum, frame):
+        stop["n"] += 1
+        if stop["n"] >= 2:
+            raise KeyboardInterrupt("second stop request: quitting without saving")
+        stop["req"] = True
+        print("\n[stop] request received: finishing the current step, then saving and exiting "
+              "(press Ctrl+C again to quit at once WITHOUT saving)", flush=True)
+
+    for sig in ("SIGINT", "SIGTERM", "SIGHUP"):
+        if hasattr(signal, sig):
+            signal.signal(getattr(signal, sig), on_signal)
+
+    def stop_requested():
+        if os.path.exists(stop_file):
+            os.remove(stop_file)
+            stop["req"] = True
+            print("[stop] STOP file found", flush=True)
+        return stop["req"]
+
+    def exit_saved(where):
+        print(f"[stop] saved at {where}. Run the same command again to continue from here.", flush=True)
+        raise SystemExit(0)
 
     # ---------------- training
     model.train()
@@ -711,8 +745,13 @@ def main():
         jobs = [(fit_rows[i], tuple(int(v) for v in rng.permutation(5))) for i in order]
         j0 = start_j if epoch == start_epoch else 0
         t0, last_ckpt = time.time(), time.time()
-        run_loss = run_acc = 0.0
-        n_seen = skipped = 0
+        ss = start_stats if epoch == start_epoch else {}
+        run_loss, run_acc = ss.get("run_loss", 0.0), ss.get("run_acc", 0.0)
+        n_seen, skipped, secs0 = ss.get("n_seen", 0), ss.get("skipped", 0), ss.get("secs", 0.0)
+
+        def stats():
+            return dict(run_loss=run_loss, run_acc=run_acc, n_seen=n_seen, skipped=skipped,
+                        secs=secs0 + time.time() - t0)
         opt.zero_grad(set_to_none=True)
         for jj, x, err in prefetch(jobs[j0:]):
             j = j0 + jj
@@ -747,8 +786,11 @@ def main():
                 opt.step()
                 opt.zero_grad(set_to_none=True)
                 sched.step()
+                if not last and stop_requested():
+                    save_ckpt(epoch, j + 1, stats())
+                    exit_saved(f"epoch {epoch + 1}, question {j + 1}/{len(jobs)}")
                 if not last and time.time() - last_ckpt > args.ckpt_minutes * 60:
-                    save_ckpt(epoch, j + 1)
+                    save_ckpt(epoch, j + 1, stats())
                     last_ckpt = time.time()
             if (jj + 1) % args.log_every == 0 or last or jj == 0:
                 spe = (time.time() - t0) / (jj + 1)
@@ -757,10 +799,15 @@ def main():
                       f"{run_loss / max(1, n_seen):.3f} | train acc {run_acc / max(1, n_seen):.3f} | lr "
                       f"{sched.get_last_lr()[0]:.2e} | {spe:.2f} s/question | epoch ETA "
                       f"{(len(jobs) - j - 1) * spe / 60:.0f} min{mem}", flush=True)
+        st_end = stats()
         entry = dict(epoch=epoch + 1, train_loss=round(run_loss / max(1, n_seen), 4),
                      train_acc=round(run_acc / max(1, n_seen), 4), skipped=skipped,
-                     secs_per_question=round((time.time() - t0) / max(1, len(jobs) - j0), 3))
+                     secs_per_question=round(st_end["secs"] / max(1, len(jobs)), 3))
         model.save_pretrained(os.path.join(args.work_dir, f"adapter_{tag}_e{epoch + 1}"))
+        if j0 < len(jobs):
+            save_ckpt(epoch, len(jobs), st_end)  # training part of this epoch done; a restart only re-scores
+        if stop_requested():
+            exit_saved(f"the end of epoch {epoch + 1} (its held-out check runs when you restart)")
         if args.mode == "holdout":
             rec = score(hold_rows, f"held-out e{epoch + 1}")
             entry["heldout_acc_id"] = round(accuracy(rec["P"][:, 0], hold_rows), 4)
