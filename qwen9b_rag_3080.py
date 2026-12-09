@@ -23,6 +23,9 @@ Two steps, run one after the other:
        python qwen9b_rag_3080.py train --rag_ctx rag_ctx.jsonl --mode score --adapter ft_work_rag/adapter_holdout_fold0_e2 \
            --score_splits test --data_dir ... --linear_kernel torch
 
+Optional: --hints preds/lookalike_hints_holdout.jsonl,preds/lookalike_hints_test.jsonl (from image_lookalike_jepa.py)
+also puts the look-alike photos' question/answer in front of the prompt (competition questions only).
+
 Needs qwen9b_dora_3080.py in the same folder, plus:  pip install faiss-cpu pyarrow pandas
 """
 import argparse
@@ -241,25 +244,50 @@ def retrieve(argv):
 # ------------------------------------------------------------------------------------------------ 2) train / score
 def train(argv):
     ap = argparse.ArgumentParser(add_help=False)
-    ap.add_argument("--rag_ctx", required=True, help="rag_ctx.jsonl from the retrieve step")
+    ap.add_argument("--rag_ctx", default="", help="rag_ctx.jsonl from the retrieve step")
+    ap.add_argument("--hints", default="", help="comma list of lookalike_hints_*.jsonl from image_lookalike_jepa.py: "
+                    "adds the look-alike photos' questions/answers to the prompt (holdout file for train + held-out, "
+                    "test file for test)")
     known, rest = ap.parse_known_args(argv)
+    if not known.rag_ctx and not known.hints:
+        raise SystemExit("give --rag_ctx and/or --hints")
     ctx = {}
-    with open(known.rag_ctx, encoding="utf-8") as fh:
-        for line in fh:
-            d = json.loads(line)
-            ctx[ctx_key(d["q"], d["opts"])] = d["ctx"]
-    print(f"[rag] {len(ctx)} contexts from {known.rag_ctx}", flush=True)
+    if known.rag_ctx:
+        with open(known.rag_ctx, encoding="utf-8") as fh:
+            for line in fh:
+                d = json.loads(line)
+                ctx[ctx_key(d["q"], d["opts"])] = d["ctx"]
+        print(f"[rag] {len(ctx)} contexts from {known.rag_ctx}", flush=True)
     import qwen9b_dora_3080 as Q
+    hints = {}
+    if known.hints:  # hint files are keyed by question id: map ids to question+options via the competition files
+        dd = argparse.ArgumentParser(add_help=False)
+        dd.add_argument("--data_dir", required=True)
+        data_dir = dd.parse_known_args(rest)[0].data_dir
+        by_id = {}
+        for split in ("train", "test"):
+            f = os.path.join(data_dir, f"{split}.jsonl")
+            if os.path.exists(f):
+                by_id.update({r["id"]: ctx_key(r["q"], r["opts"]) for r in Q.load_rows(f, data_dir)})
+        for f in known.hints.split(","):
+            with open(f, encoding="utf-8") as fh:
+                for line in fh:
+                    d = json.loads(line)
+                    if d.get("hint_bn") and d["id"] in by_id:
+                        hints[by_id[d["id"]]] = d["hint_bn"]
+        print(f"[rag] look-alike hints for {len(hints)} competition questions (extra questions get none)", flush=True)
     orig = Q.build_prompt
     count = {"n": 0, "miss": 0, "said": False}
 
     def build_prompt(q, opts, perm, key):
         system, user = orig(q, opts, perm, key)
-        c = ctx.get(ctx_key(q, opts))
+        k = ctx_key(q, opts)
+        c, h = ctx.get(k), hints.get(k)
         count["n"] += 1
-        if c:
-            user = HEADER + c + "\n\n" + user
-        else:
+        parts = ([h] if h else []) + ([HEADER + c] if c else [])
+        if parts:
+            user = "\n\n".join(parts) + "\n\n" + user
+        if ctx and not c:
             count["miss"] += 1
         if count["n"] == 300 and not count["said"]:
             count["said"] = True

@@ -121,7 +121,7 @@ def load_rows(path, image_root, prefix=""):
             r["opts"] = [re.sub(r"^\(?[A-Ea-e][\).:]\s+", "", norm(x)) for x in (opts or [])]
             r["q"] = norm(_first(r, ["question_bn", "question", "q"]) or "")
             r["y"] = _answer_index(_first(r, ["answer", "answer_letter", "label", "answer_idx", "answer_index",
-                                             "correct", "answer_bn"]), r["opts"])
+                                             "correct", "answer_bn", "answer_text"]), r["opts"])
             r["id"] = prefix + str(_first(r, ["id", "qid", "question_id"]) or f"row{n}")
             r["img_path"] = _find_image(_first(r, ["image", "image_path", "img", "image_file", "file_name"]), image_root)
             r["_line"] = line.rstrip("\n")
