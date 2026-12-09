@@ -329,15 +329,18 @@ def embed_texts_siglip(cache, texts, args, dev, dtype):
 # %% Data: competition train/test, fold 0 held out, extra questions (5 options, de-duplicated)
 def load_data(args):
     train = load_rows(os.path.join(args.data_dir, "train.jsonl"), args.data_dir)
-    tp = os.path.join(args.data_dir, "test.jsonl")
-    test = load_rows(tp, args.data_dir) if os.path.exists(tp) else []
+    tp = args.test_jsonl or os.path.join(args.data_dir, "test.jsonl")
+    troot = args.test_image_root or (os.path.dirname(os.path.abspath(args.test_jsonl)) if args.test_jsonl else args.data_dir)
+    test = load_rows(tp, troot) if os.path.exists(tp) else []
+    for r in test:
+        r["_root"] = troot
     fold = folds_for(train)
     for r, f in zip(train, fold):
         r["split"], r["fold"] = "train", int(f)
     for r in test:
         r["split"], r["fold"] = "test", -1
     for r in train + test:  # file size in the key: a new test set that reuses file names cannot hit stale vectors
-        rel = os.path.relpath(r["img_path"], args.data_dir).replace("\\", "/")
+        rel = os.path.relpath(r["img_path"], r.get("_root", args.data_dir)).replace("\\", "/")
         r["ikey"] = f"comp/{rel}|{os.path.getsize(r['img_path']) if os.path.exists(r['img_path']) else -1}"
     extra = []
     if args.extra_jsonl:
@@ -875,6 +878,8 @@ PRED_SIZES = {  # answer predictor presets
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--data_dir", required=True)
+    ap.add_argument("--test_jsonl", default="", help="score this test file instead of <data_dir>/test.jsonl (e.g. Stage 2)")
+    ap.add_argument("--test_image_root", default="", help="folder its image paths are relative to (default: its folder)")
     ap.add_argument("--extra_jsonl", default="")
     ap.add_argument("--extra_image_root", default="")
     ap.add_argument("--work_dir", default="img_work", help="embedding caches + leakage-check outputs")
