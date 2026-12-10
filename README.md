@@ -57,3 +57,4 @@ Findings before any GPU run (CPU, real training data): question-text retrieval d
 text duplicate, but the duplicate's answer is among the options only 17% of the time and right only 49% of those times (different
 images). No two training images are near-duplicates. The 31B's remaining mistakes are Bangladesh-specific recognition, which is
 what fine-tuning targets.
+| `stack_submit.py` | Stack any held-out/test member pairs (npz, eval_scores.jsonl or probs CSV) and write a submission |
