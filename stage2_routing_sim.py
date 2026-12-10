@@ -42,6 +42,29 @@ def norm_logp(L):
     return L - np.logaddexp.reduce(L, axis=1, keepdims=True)
 
 
+def load_ckpt(path):
+    """Lb/Lt from ckpt_31b_heldout.npz, from a Kaggle download where they sit in a sub-folder of the archive
+    (e.g. 'ckpt_31b_heldout/Lb'), or from an unpacked folder holding Lb.npy and Lt.npy (possibly one level down)."""
+    import glob
+    if os.path.isdir(path):
+        found = {}
+        for k in ("Lb", "Lt"):
+            hits = sorted(glob.glob(os.path.join(path, "**", k + ".npy"), recursive=True))
+            if hits:
+                found[k] = np.load(hits[0])
+        if len(found) == 2:
+            return found["Lb"], found["Lt"]
+        hits = sorted(glob.glob(os.path.join(path, "**", "*.npz"), recursive=True))
+        if not hits:
+            raise SystemExit(f"{path}: no Lb.npy/Lt.npy or .npz inside")
+        path = hits[0]
+    z = np.load(path, allow_pickle=False)
+    names = {os.path.basename(n[:-4] if n.endswith(".npy") else n): n for n in z.files}
+    if "Lb" not in names or "Lt" not in names:
+        raise SystemExit(f"{path}: no Lb/Lt arrays inside, found {z.files[:10]}")
+    return z[names["Lb"]], z[names["Lt"]]
+
+
 def margin(L):
     s = np.sort(L, axis=1)
     return s[:, -1] - s[:, -2]
@@ -78,8 +101,8 @@ def main():
     n = len(ids)
     T31 = norm_logp(np.log(np.clip(np.asarray(z31["probs"], np.float64), 1e-9, 1)).mean(1))
     if args.ckpt:
-        c = np.load(args.ckpt)
-        Lb, Lt = norm_logp(c["Lb"].astype(np.float64)), norm_logp(c["Lt"].astype(np.float64))
+        Lb, Lt = load_ckpt(args.ckpt)
+        Lb, Lt = norm_logp(np.asarray(Lb, np.float64)), norm_logp(np.asarray(Lt, np.float64))
         if len(Lb) != n:
             raise SystemExit(f"--ckpt has {len(Lb)} rows but --t31 has {n} ids: use files from the same notebook run")
         tiled_ok = np.zeros(n, bool)
