@@ -36,7 +36,9 @@
 # Accelerator: none needed.
 
 # %% Settings
+USE_BASE_31B = True       # False = Stage-2 style: no base 31B (Stage 2 can only afford ONE 31B: the fine-tuned one)
 MEMBERS = {   # name: (held-out file pattern, test file pattern); searched anywhere under /kaggle/input
+    "31b_ft_tiled":   ("gemma4-31b-ft-tiled__train__*.npz", "gemma4-31b-ft-tiled__test__*.npz"),   # ft31_tiled_pipeline
     "31b_ft":         ("gemma4-31b-ft-full560__train__*.npz", "gemma4-31b-ft-full560__test__*.npz|test_probs_gemma31b_ft.csv"),
     "qwen_dora_rot5": ("qwen9b-dora-e3-rot5__train__bn__rev__*.npz", "qwen9b-dora-e3-rot5__test__bn__rev__*.npz"),
     "qwen_ft_e3":     ("qwen3.5-9b-ft-e3__train__*.npz", "qwen3.5-9b-ft-e3__test__*.npz"),
@@ -226,9 +228,11 @@ def add(name, Lh, Lt):
 
 print("members:")
 # the teammate's tiled 31B: raw logits (held-out checkpoint + his test logits) if available, else the combined file
-f_t31 = find("gemma4-31b-tiled__train__*.npz")
+f_t31 = find("gemma4-31b-tiled__train__*.npz") if USE_BASE_31B else None
 f_ck, f_tta5 = find("ckpt_31b_heldout.npz"), find("gemma4_31b_test_tiled_tta5_logits.npy")
-if f_t31 and f_ck and f_tta5:
+if not USE_BASE_31B:
+    print("   (base 31B left out: USE_BASE_31B = False)")
+elif f_t31 and f_ck and f_tta5:
     ck_ids, _ = read_npz(f_t31)                     # the checkpoint rows follow this file's id order
     Lt_ck = load_ckpt_Lt(f_ck)
     assert len(Lt_ck) == len(ck_ids), "ckpt_31b_heldout.npz and the tiled .npz come from different runs"
@@ -243,11 +247,12 @@ elif f_t31 and find("gemma4-31b-tiled__test__*.npz"):
     print("   (raw 31B logits not found: using the combined tiled file, text tie-break already inside)")
     add("31b_tiled+text", load_member(f_t31, HELD), load_member(find("gemma4-31b-tiled__test__*.npz"), TEST))
 else:
-    raise SystemExit("the teammate's tiled 31B files are required: gemma4-31b-tiled__train__*.npz plus either "
+    raise SystemExit("USE_BASE_31B = True needs the teammate's tiled 31B files: gemma4-31b-tiled__train__*.npz plus either "
                      "ckpt_31b_heldout.npz + gemma4_31b_test_tiled_tta5_logits.npy or gemma4-31b-tiled__test__*.npz")
-if USE_TEXT_MEMBER:
-    add("text", txt_held, TXT_TEST)
 for name, (ph, pt) in MEMBERS.items():
+    if name == "31b_ft" and "31b_ft_tiled" in NAMES:
+        print("   - 31b_ft           not used: the fine-tuned tiled run already contains its first look")
+        continue
     fh, ft = find(ph), find(pt)
     if not fh or not ft:
         print(f"   - {name:16s} not used: {'held-out' if not fh else 'test'} file not found ({ph if not fh else pt})")
@@ -255,6 +260,9 @@ for name, (ph, pt) in MEMBERS.items():
     Lh, Lt = load_member(fh, HELD), load_member(ft, TEST)
     if Lh is not None and Lt is not None:
         add(name, Lh, Lt)
+if USE_TEXT_MEMBER:
+    add("text", txt_held, TXT_TEST)
+assert NAMES and NAMES[0] != "text", "no 31B member found: attach the 31B files"
 H, T = np.stack(H), np.stack(T)          # (M, 596, 5), (M, n_test, 5)
 y = y_all[va]
 M = len(NAMES)

@@ -59,3 +59,4 @@ images). No two training images are near-duplicates. The 31B's remaining mistake
 what fine-tuning targets.
 | `stack_submit.py` | Stack any held-out/test member pairs (npz, eval_scores.jsonl or probs CSV) and write a submission |
 | `final_stack_submit.ipynb` | Final CPU submission: tiled 31B + text model + fine-tuned 31B + Qwen; linear vs Optuna vs monotone LightGBM stacker, nested CV |
+| `ft31_tiled_pipeline.ipynb` | Fine-tuned 31B with the teammate's full pipeline (first look + tiles x 5 orders on hardest 30%); held-out report + Stage-2 routing table |
