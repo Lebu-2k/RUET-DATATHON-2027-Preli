@@ -56,6 +56,12 @@ SEED = 42
 MAX_MEMORY = {0: "12.5GiB", 1: "13.5GiB"}
 CPU_OFFLOAD_GIB = 24
 LIMIT_TRAIN = None              # e.g. 40 for a dry run
+# Test-set answers for the stacker. Attach an earlier run's output (adapter/ + train_state.json + eval_scores.jsonl):
+SCORE_ONLY = False              # True: no training, just load the attached adapter and score
+SCORE_TEST = False              # True: also score the test questions (full image, 560 tokens, ≈ 5.4 h for 3,947).
+                                # Writes gemma4-31b-ft-full560__test__bnsys__id__s0of1.npz + test_probs_gemma31b_ft.csv.
+                                # Resumable: if the time runs out, attach this output and run again.
+LIMIT_TEST = None               # e.g. 20 for a dry run
 
 # %% Environment
 import gc
@@ -126,6 +132,7 @@ if len(roots) != 1:
 DATA = roots[0]
 train_data = load_jsonl(DATA / "train.jsonl")
 ROW = {r["id"]: r for r in train_data}
+test_data = load_jsonl(DATA / "test.jsonl")[:LIMIT_TEST]
 
 
 def fold0_split(train_data):
@@ -362,6 +369,8 @@ def put(rid, tag, L):
 EVAL_SEC = {"full560": 4.3 * 1.15, "tiles280": 8.9 * 1.15}   # scout speeds (+15% for the adapter)
 need_base = EVAL_BASE and not all((i, "full560") in STORE for i in EVAL)
 eval_reserve = sum(len(EVAL) * EVAL_SEC.get(t, 6) for t in EVAL_TAGS) + (len(EVAL) * 4.3 if need_base else 0)
+if SCORE_TEST:
+    eval_reserve += sum((r["id"], "test_ft_full560") not in STORE for r in test_data) * EVAL_SEC["full560"]
 TRAIN_END = DEADLINE - eval_reserve - 15 * 60
 if TRAIN_MAX_H:
     TRAIN_END = min(TRAIN_END, time.time() + TRAIN_MAX_H * 3600)
@@ -376,6 +385,8 @@ STATE = {"seen": 0, "opt_steps": 0, "skipped": 0}
 resume = sorted(INPUT.rglob("train_state.json"))
 model.config.use_cache = False
 model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+if SCORE_ONLY and not (resume and (resume[-1].parent / "adapter" / "adapter_config.json").is_file()):
+    raise RuntimeError("SCORE_ONLY needs an earlier run's output attached (adapter/ next to train_state.json)")
 if resume and (resume[-1].parent / "adapter" / "adapter_config.json").is_file():
     STATE.update(json.load(open(resume[-1])))
     model = PeftModel.from_pretrained(model, resume[-1].parent / "adapter", is_trainable=True)
@@ -428,7 +439,7 @@ t_start, last_save, n_timed = time.time(), time.time(), 0
 model.train()
 optimizer.zero_grad(set_to_none=True)
 bar = tqdm(total=len(items), initial=STATE["seen"], desc=f"training ({ADAPTER})")
-for k in range(STATE["seen"], len(items)):
+for k in range(STATE["seen"], STATE["seen"] if SCORE_ONLY else len(items)):
     if time.time() > TRAIN_END:
         print(f"\nTime budget for training reached at {hours():.2f} h")
         break
@@ -514,6 +525,45 @@ for tag in EVAL_TAGS:
     st, SEC[st] = score_eval(tag)
 if need_base:
     st, SEC[st] = score_eval("full560", use_adapter=False)
+
+
+@torch.inference_mode()
+def score_test():
+    """Fine-tuned 31B on the test questions: the same view, prompt and batch size as the held-out score above."""
+    todo = [r for r in test_data if (r["id"], "test_ft_full560") not in STORE]
+    print(f"test: {len(test_data) - len(todo)} already scored, {len(todo)} to go (≈ {len(todo) * 4.6 / 3600:.1f} h)")
+    t0 = time.time()
+    for k in tqdm(range(0, len(todo), 2), desc="test_ft_full560"):
+        if time.time() > DEADLINE - 10 * 60:
+            print("  test: stopped for time. Attach this output and run again to finish.")
+            break
+        rows = todo[k:k + 2]
+        for r, l in zip(rows, letter_logits(rows, "full", 560).cpu().numpy()):
+            put(r["id"], "test_ft_full560", l)
+    SEC["test_ft_full560"] = (time.time() - t0) / max(len(todo), 1)
+    done = [r["id"] for r in test_data if (r["id"], "test_ft_full560") in STORE]
+    if len(done) < len(test_data):
+        print(f"test: {len(done)}/{len(test_data)} scored — not complete, no test files written yet")
+        return
+    L = np.stack([STORE[(i, "test_ft_full560")] for i in done])
+    bad = ~np.isfinite(L).all(1)
+    L[bad] = 0.0  # a failed question becomes "no opinion" (uniform)
+    P = np.exp(L - L.max(1, keepdims=True))
+    P /= P.sum(1, keepdims=True)
+    np.savez(OUTPUT / "gemma4-31b-ft-full560__test__bnsys__id__s0of1.npz", ids=np.array(done),
+             probs=P[:, None].astype(np.float32), mass=np.full((len(done), 1), np.nan),
+             ntok=np.zeros(len(done), np.int32), secs=np.full(len(done), SEC["test_ft_full560"], np.float32),
+             nan=bad[:, None], meta=np.array(json.dumps({"key": "gemma4-31b-ft-full560", "split": "test"})))
+    d = pd.DataFrame(P, columns=LETTERS)
+    d.insert(0, "id", done)
+    d.to_csv(OUTPUT / "test_probs_gemma31b_ft.csv", index=False)
+    print(f"test: all {len(done)} scored ({int(bad.sum())} failed → uniform) → "
+          "gemma4-31b-ft-full560__test__bnsys__id__s0of1.npz, test_probs_gemma31b_ft.csv | letter share "
+          f"{pd.Series(P.argmax(1)).map(dict(enumerate(LETTERS))).value_counts(normalize=True).round(3).to_dict()}")
+
+
+if SCORE_TEST:
+    score_test()
 _out.close()
 
 

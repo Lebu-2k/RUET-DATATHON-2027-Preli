@@ -58,3 +58,4 @@ text duplicate, but the duplicate's answer is among the options only 17% of the 
 images). No two training images are near-duplicates. The 31B's remaining mistakes are Bangladesh-specific recognition, which is
 what fine-tuning targets.
 | `stack_submit.py` | Stack any held-out/test member pairs (npz, eval_scores.jsonl or probs CSV) and write a submission |
+| `final_stack_submit.ipynb` | Final CPU submission: tiled 31B + text model + fine-tuned 31B + Qwen; linear vs Optuna vs monotone LightGBM stacker, nested CV |
