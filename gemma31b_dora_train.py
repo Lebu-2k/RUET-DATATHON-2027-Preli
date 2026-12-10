@@ -2,8 +2,9 @@
 # # Fine-tune Gemma 4 31B on the training set: QDoRA (default) or QLoRA, on 2×T4
 #
 # **What this does.** The 31B is frozen in 4-bit; small trainable adapters are added to its language layers and
-# trained on the training questions **minus the 300 held-out eval questions** (V1's 100 + 200 fresh, the same
-# split as `test2h_cascade_qwen`). The loss is the same thing we score at test time: cross-entropy over the five
+# trained on the training questions **minus the team's 596 held-out questions** (fold 0, the same split as the Qwen
+# fine-tunes, the stacker and the routing simulation), plus extra questions from an attached, leak-checked set
+# (`EXTRA_JSONL`, `EXTRA_PER_EPOCH` per epoch). The loss is the same thing we score at test time: cross-entropy over the five
 # letter logits A–E at the answer position. Options are shuffled every time a question is seen, so the adapter learns
 # content, not "the answer is usually A".
 #
@@ -28,7 +29,7 @@ MODEL_SOURCE = "hf"             # "hf": download (Internet ON) | "kaggle": attac
 HF_MODEL_ID = "unsloth/gemma-4-31B-it-unsloth-bnb-4bit"
 HF_CACHE_DIR = "/tmp/hf"
 MODEL_DIR = None
-ADAPTER = "dora"                # "dora" (weight-decomposed LoRA) | "lora"
+ADAPTER = "lora"                # "lora" (faster) | "dora" (weight-decomposed LoRA; slower on a 4-bit model)
 TARGETS = "attn"                # "attn": q,k,v,o projections | "all": + MLP (≈3× more trainable weights, slower)
 LORA_R, LORA_ALPHA, LORA_DROPOUT = 16, 32, 0.05
 LR = 1e-4
@@ -38,9 +39,18 @@ EPOCHS = 1
 TRAIN_SOFT = 280                # image tokens while training (faster); inference later uses 560 / tiles
 TIME_BUDGET_H = 11.5            # whole notebook (Kaggle limit 12 h)
 TRAIN_MAX_H = None              # optional extra cap on training hours
-EVAL_EXTRA = 200
-EVAL_TAGS = ["full560"]         # adapter evaluated on the 300 held-out questions; add "tiles280" if time allows
-EVAL_BASE = True                # also score the base model on them (skipped if attached eval_scores.jsonl has it)
+EVAL_SPLIT = "fold0"            # "fold0": the team's 596 held-out questions (StratifiedKFold(5, shuffle, 42), fold 0)
+                                # "v300": the older 300-question split (V1's 100 + 200 fresh)
+EVAL_EXTRA = 200                # only for "v300"
+EVAL_TAGS = ["full560"]         # adapter evaluated on the held-out questions; add "tiles280" if time allows
+EVAL_BASE = False               # also score the base model (≈45 min for 596). The base first look is already in
+                                # ckpt_31b_heldout.npz, so compare offline instead (see the end of the notebook)
+# Extra training questions (e.g. the teammate's curated set AFTER our leak check). The first file name found under
+# /kaggle/input is used; None = competition questions only. Rows: question_bn, options_bn (5), answer (letter),
+# image_file (or image). Images are looked up under EXTRA_IMAGE_DIR, or found automatically.
+EXTRA_JSONL = ["extra_clean.jsonl", "clean_external_vqa.jsonl"]
+EXTRA_IMAGE_DIR = None
+EXTRA_PER_EPOCH = 2400          # extra questions mixed into each epoch (a fresh random sample every epoch)
 SAVE_EVERY_MIN = 30
 SEED = 42
 MAX_MEMORY = {0: "12.5GiB", 1: "13.5GiB"}
@@ -118,6 +128,15 @@ train_data = load_jsonl(DATA / "train.jsonl")
 ROW = {r["id"]: r for r in train_data}
 
 
+def fold0_split(train_data):
+    """The team's held-out split: StratifiedKFold(5, shuffle=True, random_state=42) on the answer letter, file order,
+    fold 0 (596 questions) — identical to qwen9b_dora_3080.py, the stacker and the routing simulation."""
+    from sklearn.model_selection import StratifiedKFold
+    y = np.array([LETTERS.index(r["answer"]) for r in train_data])
+    _, va = next(iter(StratifiedKFold(5, shuffle=True, random_state=42).split(np.zeros(len(y)), y)))
+    return [train_data[i]["id"] for i in sorted(va)]
+
+
 def eval_split(train_data, n_extra):
     """V1's 100 validation ids (seed 42, row 0 excluded) + n_extra FRESH ids (seed 2027) from the rest."""
     rng = np.random.default_rng(42)
@@ -128,11 +147,45 @@ def eval_split(train_data, n_extra):
     return v100, fresh
 
 
-V100, FRESH = eval_split(train_data, EVAL_EXTRA)
+if EVAL_SPLIT == "fold0":
+    V100, FRESH = [], fold0_split(train_data)
+else:
+    V100, FRESH = eval_split(train_data, EVAL_EXTRA)
 EVAL = V100 + FRESH
 FIT = [r for r in train_data if r["id"] not in set(EVAL)][:LIMIT_TRAIN]
 GOLD = {i: LETTERS.index(ROW[i]["answer"]) for i in EVAL}
-print(f"train on {len(FIT)} questions, hold out {len(EVAL)} ({len(V100)} V100 + {len(FRESH)} fresh)")
+print(f"train on {len(FIT)} competition questions, hold out {len(EVAL)} ({EVAL_SPLIT})")
+
+# ---- extra questions
+EXTRA = []
+_extra_files = [p for name in (EXTRA_JSONL or []) for p in sorted(INPUT.rglob(name))]
+if _extra_files:
+    xf = _extra_files[0]
+    if xf.name == "clean_external_vqa.jsonl":
+        print("WARNING: using the extra set WITHOUT our leak check. Run image_lookalike_jepa.py --steps leak on it "
+              "and attach the extra_clean.jsonl it writes instead.")
+    raw = load_jsonl(xf)
+    img_dir = Path(EXTRA_IMAGE_DIR) if EXTRA_IMAGE_DIR else None
+    first = next((r.get("image_file") or r.get("image") for r in raw if (r.get("image_file") or r.get("image"))), None)
+    if img_dir is None and first:
+        hits = [h for h in INPUT.rglob(Path(str(first)).name)]
+        img_dir = hits[0].parent if hits else None
+        if hits and Path(str(first)).parent != Path("."):
+            img_dir = hits[0].parents[len(Path(str(first)).parts) - 1]
+    if img_dir is None:
+        raise RuntimeError(f"Images for {xf.name} not found under {INPUT}: attach them or set EXTRA_IMAGE_DIR")
+    for n, r in enumerate(raw):
+        opts, ans = r.get("options_bn") or r.get("options"), str(r.get("answer", "")).strip().upper()
+        img = r.get("image_file") or r.get("image")
+        if not img or not isinstance(opts, list) or len(opts) != 5 or ans not in LETTERS:
+            continue
+        if not (img_dir / img).is_file():
+            continue
+        EXTRA.append({"id": f"ext_{n}", "image": str(img_dir / img), "question_bn": r.get("question_bn") or
+                      r.get("question", ""), "options_bn": opts, "answer": ans})
+    print(f"extra questions: {len(EXTRA)} usable from {xf} (images in {img_dir}); {EXTRA_PER_EPOCH} per epoch")
+else:
+    print("no extra questions attached: training on competition questions only")
 
 LETTER_PREFIX = re.compile(r"^[A-Ea-e][\)\.\:\-]\s*")
 clean_options = lambda row: [LETTER_PREFIX.sub("", str(o).strip()) for o in row["options_bn"]]
@@ -334,7 +387,20 @@ model.print_trainable_parameters()
 params = [p for p in model.parameters() if p.requires_grad]
 assert params, "no trainable parameters — target names did not match"
 optimizer = torch.optim.AdamW(params, lr=LR, weight_decay=0.0)
-PLAN = {"steps": max(1, math.ceil(EPOCHS * len(FIT) / GRAD_ACCUM))}
+POOL = FIT + EXTRA  # items index into this list
+
+
+def epoch_items(e):
+    """Every competition question once + a fresh sample of extra questions, shuffled (reproducible on resume)."""
+    rng = np.random.default_rng(SEED + e)
+    idx = list(range(len(FIT)))
+    if EXTRA:
+        idx += (len(FIT) + rng.choice(len(EXTRA), size=min(EXTRA_PER_EPOCH, len(EXTRA)), replace=False)).tolist()
+    return [(e, int(i)) for i in rng.permutation(idx)]
+
+
+items = [it for e in range(EPOCHS) for it in epoch_items(e)]
+PLAN = {"steps": max(1, math.ceil(len(items) / GRAD_ACCUM))}
 
 
 def lr_factor(step):  # warm-up, then cosine down to 10% over the steps that fit in the time budget
@@ -352,12 +418,11 @@ scaler = torch.amp.GradScaler("cuda", enabled=HAS_CUDA)
 def save(final=False):
     model.save_pretrained(OUTPUT / "adapter")
     json.dump({**STATE, "adapter": ADAPTER, "targets": TARGETS, "r": LORA_R, "train_soft": TRAIN_SOFT,
-               "held_out": "eval_split(V100 + %d fresh)" % EVAL_EXTRA, "final": final},
+               "held_out": EVAL_SPLIT, "extra": len(EXTRA), "extra_per_epoch": EXTRA_PER_EPOCH, "final": final},
               open(OUTPUT / "train_state.json", "w"), indent=1)
 
 
 # %% Training (time-budgeted)
-items = [(e, i) for e in range(EPOCHS) for i in np.random.default_rng(SEED + e).permutation(len(FIT))]
 LOG, run_loss, run_hit, run_n = [], 0.0, 0, 0
 t_start, last_save, n_timed = time.time(), time.time(), 0
 model.train()
@@ -368,7 +433,7 @@ for k in range(STATE["seen"], len(items)):
         print(f"\nTime budget for training reached at {hours():.2f} h")
         break
     epoch, idx = items[k]
-    row = FIT[idx]
+    row = POOL[idx]
     perm = tuple(np.random.default_rng(SEED * 100_003 + k).permutation(5).tolist())  # reproducible on resume
     target = perm.index(LETTERS.index(row["answer"]))                                  # slot holding the answer
     logits = letter_logits([row], "full", TRAIN_SOFT, [perm])
@@ -398,7 +463,8 @@ for k in range(STATE["seen"], len(items)):
                                                             fit_n // GRAD_ACCUM))
             if STATE["opt_steps"] == 2:
                 print(f"\n{sec:.1f} s per training question → about {min(fit_n, len(items))} of {len(items)} "
-                      f"({min(fit_n, len(items)) / len(FIT):.2f} epochs) fit in the time budget")
+                      f"planned questions fit in this session. Whole plan ≈ {len(items) * sec / 3600:.1f} h of "
+                      f"training (+ ~1 h per session for loading and evaluation)")
         if STATE["opt_steps"] % 10 == 0:
             LOG.append(dict(step=STATE["opt_steps"], seen=STATE["seen"], hours=round(hours(), 3),
                             loss=run_loss / max(run_n, 1), train_acc=run_hit / max(run_n, 1),
@@ -415,7 +481,7 @@ save(final=STATE["seen"] >= len(items))
 if STATE["skipped"] > 0.05 * max(STATE["seen"], 1):
     print(f"WARNING: {STATE['skipped']} questions gave non-finite loss (fp16 overflow) — results may be unreliable")
 print(f"Training stopped at {hours():.2f} h: {STATE['seen']} questions seen "
-      f"({STATE['seen'] / len(FIT):.2f} epochs), {STATE['opt_steps']} optimizer steps")
+      f"({STATE['seen'] / len(items) * EPOCHS:.2f} of {EPOCHS} planned epoch(s)), {STATE['opt_steps']} optimizer steps")
 model.eval()
 free_gpu()
 
@@ -470,10 +536,25 @@ for tag in ["full560", "tiles280"] + [f"ft_{t}" for t in EVAL_TAGS]:
                          n=len(ids), acc=round(c.mean(), 3), acc_V100=round(c[v].mean(), 3) if v.any() else None,
                          acc_FRESH=round(c[~v].mean(), 3) if (~v).any() else None, wins_vs_base560=int((c & ~b).sum()),
                          losses=int((~c & b).sum()), p=round(mcnemar_p(b, c), 3)))
+# held-out run in the team's .npz format (for the stacker / routing simulation)
+for tag in EVAL_TAGS:
+    ids = [i for i in EVAL if (i, "ft_" + tag) in STORE]
+    if ids:
+        L = np.stack([STORE[(i, "ft_" + tag)] for i in ids])
+        P = np.exp(L - L.max(1, keepdims=True))
+        P /= P.sum(1, keepdims=True)
+        out = OUTPUT / f"gemma4-31b-ft-{tag}__train__bnsys__id__s0of1.npz"
+        np.savez(out, ids=np.array(ids), probs=P[:, None].astype(np.float32), mass=np.full((len(ids), 1), np.nan),
+                 ntok=np.zeros(len(ids), np.int32), secs=np.full(len(ids), SEC.get("ft_" + tag, 0.0), np.float32),
+                 nan=np.zeros((len(ids), 1), bool), meta=np.array(json.dumps({"key": f"gemma4-31b-ft-{tag}",
+                                                                              "split": "train", "held_out": EVAL_SPLIT})))
+        acc = np.mean([np.argmax(STORE[(i, "ft_" + tag)]) == GOLD[i] for i in ids])
+        print(f"fine-tuned {tag}: {acc:.4f} on {len(ids)} held-out questions → {out.name}")
 table = pd.DataFrame(rows_out)
 print(table.to_string(index=False))
 json.dump(dict(hours=round(hours(), 2), state=STATE, adapter=ADAPTER, targets=TARGETS, r=LORA_R, lr=LR,
                train_soft=TRAIN_SOFT, eval_seconds_per_question=SEC, table=rows_out, log_tail=LOG[-5:]),
           open(OUTPUT / "finetune_report.json", "w"), indent=1, default=str)
-print("\nUse the adapter only if 'fine-tuned full560' beats 'base full560' on the FRESH column and p < 0.1; "
-      "otherwise keep the base model. Inference speed with the adapter:", {k: round(v, 2) for k, v in SEC.items()})
+print("\nCompare with the base 31B first look on the same questions (offline, seconds): rag_rerank_check-style "
+      "stack or stage2_routing_sim.py with this run's .npz. Keep the adapter only if it fixes clearly more held-out "
+      "questions than it breaks. Inference speed with the adapter:", {k: round(v, 2) for k, v in SEC.items()})
