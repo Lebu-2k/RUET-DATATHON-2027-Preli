@@ -84,6 +84,9 @@ def main():
     ap.add_argument("--slug", default="onneshon-curated-extra")
     ap.add_argument("--title", default="Onneshon curated external VQA (leak-checked)")
     ap.add_argument("--no_images", action="store_true", help="write only the jsonl (images already on Kaggle)")
+    ap.add_argument("--all_images", action="store_true",
+                    help="copy EVERY photo in --image_dir, not only those the curated questions use "
+                         "(includes photos the leak check flagged: they then sit in the dataset unused)")
     args = ap.parse_args()
 
     raw = [json.loads(l) for l in open(args.in_jsonl, encoding="utf-8") if l.strip()]
@@ -160,7 +163,9 @@ def main():
     if not args.no_images:
         dst = os.path.join(args.out_dir, "images")
         os.makedirs(dst, exist_ok=True)
-        for f in sorted({r["image_file"] for r in out}):
+        files = (sorted(os.path.relpath(os.path.join(d, f), args.image_dir) for d, _, fs in os.walk(args.image_dir)
+                        for f in fs) if args.all_images else sorted({r["image_file"] for r in out}))
+        for f in files:
             t = os.path.join(dst, f)
             os.makedirs(os.path.dirname(t), exist_ok=True)
             if not os.path.exists(t):
@@ -190,7 +195,7 @@ Extra 5-option Bangla VQA questions for fine-tuning (Qwen3.5-9B, Gemma-4 31B) in
 **Files**
 - `curated_external_vqa.jsonl`: {len(out):,} questions. Fields: `id`, `source`, `image_file` (in `images/`),
   `question_bn`, `options_bn` (5), `answer` (letter), `answer_text`, `q_type`.
-- `images/`: the {n_img:,} photos these questions use.
+- `images/`: {n_img:,} photos ({"every photo of the source folder, including some no question uses" if args.all_images else "the photos these questions use"}).
 - `curation_stats.json`: counts of what was kept and dropped.
 
 **Stats**: input {len(raw):,} → kept {len(out):,}. Correct letter before {dict(sorted(before_letters.items()))},
