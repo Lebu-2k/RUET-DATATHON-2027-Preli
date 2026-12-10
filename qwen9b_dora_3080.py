@@ -308,6 +308,8 @@ def main():
     ap.add_argument("--adapter", default="", help="adapter folder to start from / to score (--mode score)")
     ap.add_argument("--score_splits", default="holdout,test", help="--mode score: which to score")
     ap.add_argument("--eval_rev", type=int, default=1, help="also score with reversed option order (2-view)")
+    ap.add_argument("--eval_perms", default="", help="scoring option orders instead of identity+reversed: 'rot5' "
+                    "(the 5 cyclic shifts) or a comma list like 01234,43210")
     ap.add_argument("--quant", default="nf4", choices=["nf4", "none"], help="none: only for tiny test models")
     ap.add_argument("--slim_lm_head", type=int, default=1, help="keep only the letter rows of the output layer")
     ap.add_argument("--embed_on_cpu", default="auto", choices=["auto", "1", "0"],
@@ -567,7 +569,12 @@ def main():
                 yield j, x, err
 
     def score(rows, label):
-        perms = [IDENTITY, REVERSED] if args.eval_rev else [IDENTITY]
+        if args.eval_perms == "rot5":
+            perms = [tuple((i + k) % 5 for i in range(5)) for k in range(5)]
+        elif args.eval_perms:
+            perms = [tuple(int(c) for c in p) for p in args.eval_perms.split(",")]
+        else:
+            perms = [IDENTITY, REVERSED] if args.eval_rev else [IDENTITY]
         model.eval()
         P = np.full((len(rows), len(perms), 5), 0.2, np.float32)
         bad = np.zeros((len(rows), len(perms)), bool)
