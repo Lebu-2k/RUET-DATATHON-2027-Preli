@@ -48,7 +48,7 @@ EVAL_BASE = False               # also score the base model (≈45 min for 596).
 # Extra training questions (e.g. the teammate's curated set AFTER our leak check). The first file name found under
 # /kaggle/input is used; None = competition questions only. Rows: question_bn, options_bn (5), answer (letter),
 # image_file (or image). Images are looked up under EXTRA_IMAGE_DIR, or found automatically.
-EXTRA_JSONL = ["extra_clean.jsonl", "clean_external_vqa.jsonl"]
+EXTRA_JSONL = ["curated_external_vqa.jsonl", "extra_clean.jsonl", "clean_external_vqa.jsonl"]
 EXTRA_IMAGE_DIR = None
 EXTRA_PER_EPOCH = 2400          # extra questions mixed into each epoch (a fresh random sample every epoch)
 SAVE_EVERY_MIN = 30
