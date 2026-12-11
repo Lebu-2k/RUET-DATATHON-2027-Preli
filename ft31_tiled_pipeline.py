@@ -412,7 +412,14 @@ def run(SPLIT, do_tiles=True):
     srt = np.sort(Lb, 1)
     margin = srt[:, -1] - srt[:, -2]
     esc = np.argsort(np.where(db, margin, np.inf))[:N_ESC]
-    if Lt is None or len(dt_) != N_ESC:
+    if Lt is not None and len(dt_) < N_ESC:
+        # an earlier run tiled a smaller share (e.g. 30%): those questions are the first ones of this larger list
+        # (same first looks → same order), so keep them and tile only the new ones
+        old_esc = np.argsort(np.where(db, margin, np.inf))[:len(dt_)]
+        assert np.array_equal(old_esc, esc[:len(dt_)]), "first looks changed since the earlier run: cannot extend"
+        print(f"extending the earlier tiled pass: {int(dt_.sum())} of {len(dt_)} kept, {N_ESC - len(dt_)} more to tile")
+        dt_ = np.r_[dt_, np.zeros(N_ESC - len(dt_), bool)]
+    elif Lt is None or len(dt_) != N_ESC:
         Lt, dt_ = Lb.copy(), np.zeros(N_ESC, bool)
     t1, last, fails, n_new = time.time(), 0.0, 0, 0
     for m, j in enumerate(esc):
