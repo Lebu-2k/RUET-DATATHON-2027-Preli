@@ -32,8 +32,8 @@ USE_BASE_31B = True       # also load the teammate's BASE tiled 31B (only used i
 MEMBERS = {   # name: (held-out file pattern, test file pattern); searched anywhere under /kaggle/input
     "31b_ft_tiled":   ("gemma4-31b-ft-tiled__train__*.npz", "gemma4-31b-ft-tiled__test__*.npz"),   # ft31_tiled_pipeline
     "31b_ft":         ("gemma4-31b-ft-full560__train__*.npz", "gemma4-31b-ft-full560__test__*.npz|test_probs_gemma31b_ft.csv"),
-    "qwen_ft_e3":     ("qwen3.5-9b-ft-e3__train__*.npz", "qwen3.5-9b-ft-e3__test__*.npz"),          # teammate, 1 order
-    "qwen_ftx_e3":    ("qwen3.5-9b-ftx-e3__train__*.npz", "qwen3.5-9b-ftx-e3__test__*.npz"),        # teammate, curated extra
+    "qwen_ft_e3":     ("qwen3.5-9b-ft-e3__train__*.npz|qwen3.5-9b-ft-e3-*__train__*.npz", "qwen3.5-9b-ft-e3__test__*.npz|qwen3.5-9b-ft-e3-*__test__*.npz"),          # teammate, 1 order
+    "qwen_ftx_e3":    ("qwen3.5-9b-ftx-e3__train__*.npz|qwen3.5-9b-ftx-e3-*__train__*.npz", "qwen3.5-9b-ftx-e3__test__*.npz|qwen3.5-9b-ftx-e3-*__test__*.npz"),        # teammate, curated extra
     "qwen_dora_rot5": ("qwen9b-dora-e3-rot5__train__bn__rev__*.npz", "qwen9b-dora-e3-rot5__test__bn__rev__*.npz"),  # ours, 5 orders
     "26b":            ("gemma4-26b-a4b__train__*.npz", "gemma4-26b-a4b__test__*.npz"),
 }
