@@ -58,5 +58,6 @@ text duplicate, but the duplicate's answer is among the options only 17% of the 
 images). No two training images are near-duplicates. The 31B's remaining mistakes are Bangladesh-specific recognition, which is
 what fine-tuning targets.
 | `stack_submit.py` | Stack any held-out/test member pairs (npz, eval_scores.jsonl or probs CSV) and write a submission |
-| `final_stack_submit.ipynb` | Final CPU submission: tiled 31B + text model + fine-tuned 31B + Qwen; linear vs Optuna vs monotone LightGBM stacker, nested CV |
+| `final_stack_submit.ipynb` | Final CPU submission. Baseline = the 0.8804 recipe (fine-tuned 31B with tiles + the average of the two Qwen fine-tunes ft-e3/ftx-e3); compares recipes with the 5-order Qwen, text model and base 31B (5-fold CV × 20 seeds, switches only on ≥ 0.5 points and more fixed than broken), writes every recipe as a CSV; then linear vs Optuna vs monotone LightGBM stacker with nested CV |
+| `peft_from_state.py` | Turns a raw PEFT state dict (`ckpt_holdout_fold0/adapter.pt`) into an adapter folder, so `qwen9b_dora_3080.py --mode score --adapter` can rescore it (e.g. with 5 option orders). Checks layer names/shapes against the full-run adapter |
 | `ft31_tiled_pipeline.ipynb` | Fine-tuned 31B with the teammate's full pipeline (first look + tiles x 5 orders on hardest 30%); held-out report + Stage-2 routing table |

@@ -1,57 +1,68 @@
 # %% [markdown]
 # # অন্বেষণ — final stacked submission (CPU, ~10–20 min)
 #
-# **What this does.** It takes the saved answers of every model we trust (no GPU work here), learns how to combine
-# them on the team's **596 held-out questions** (fold 0, which none of the fine-tuned models trained on), checks each
-# way of combining *honestly* with nested cross-validation, and writes the submission.
+# **What this does.** It takes the saved answers of every model (no GPU work here), learns how to combine them on
+# the team's **596 held-out questions** (fold 0, which none of the fine-tuned models trained on), and writes the
+# submission.
 #
-# It keeps everything from the 0.8668 notebook (`onneshon_31b_heldout`) and the 0.852 pipeline (`allah-malum`):
-# * the teammate's Gemma 4 31B run: 560-token first look, then whole image + 4 zoom tiles × 5 option orders for the
-#   hardest 30% (his saved test outputs + the held-out checkpoint; nothing is re-scored);
-# * his text-only TF-IDF model (stage 1), now a separate member so the stacker learns its weight
-#   (his fixed weight was 0.05);
-# * the calibrated stacker (one temperature per model, one weight per model, 4 letter biases).
+# **Step 1 — his 0.8804 recipe is the baseline.** Fine-tuned 31B with zoom tiles (`ft31_tiled_pipeline`) +
+# ONE Qwen member that is the average of his two Qwen fine-tunes (`qwen3.5-9b-ft-e3` and the curated
+# `qwen3.5-9b-ftx-e3`), combined by the calibrated stacker (one temperature + one weight per member, 4 letter
+# biases). That is exactly what scored 0.8804.
 #
-# and adds what helped in our tests:
-# * **the fine-tuned 31B** (tiled 31B + fine-tuned 31B was 0.862 on held-out vs 0.851 for tiled 31B + Qwen);
-# * **Qwen with 5 option orders** (0.8557 vs 0.8507 in the stack).
+# **Step 2 — other recipes, compared on the same 596 questions (5-fold CV × 20 seeds, his check):**
+# * our **5-option-order Qwen** folded into the Qwen average (`qwen_avg3`) or as its own member;
+# * the three Qwens as separate members;
+# * his text-only TF-IDF model; the teammate's **base** tiled 31B.
+# A recipe replaces the baseline only if it is better by `MIN_GAIN` (≈ 3 questions) **and** fixes more questions
+# than it breaks. Every recipe is also written as `submission_recipe_<name>.csv`, so you can submit any of them.
 #
-# **Three ways of combining, compared fairly** (same folds, each tuned only on the training part of each fold):
-# 1. `linear` — the 0.8668 stacker, with all available models and weights kept ≥ 0.
-# 2. `optuna_linear` — Optuna picks which models to keep, how strongly to pull the weights together
-#    (regularisation), and whether to use temperatures and letter biases.
-# 3. `lgbm_mono` — a small LightGBM model that scores each option from every model's confidence, with
-#    **monotonic constraints**: "a model is more confident in this option" can only raise the option's score.
-#    That stops the trees from learning noise like "very confident → less likely right" from 596 questions.
-#    (The linear stacker is already monotonic because its weights are kept ≥ 0.)
+# **Step 3 — three ways of combining the chosen recipe, checked with nested CV:** `linear` (the stacker above),
+# `optuna_linear` (Optuna picks members/regularisation/biases), `lgbm_mono` (LightGBM with monotonic constraints:
+# "a model is more confident in this option" can only raise its score). `linear` is kept unless another wins by
+# `MIN_GAIN` with more fixed than broken.
 #
-# **Which one is submitted.** `linear` unless another method beats it on the nested check by at least
-# `MIN_GAIN` and fixes more questions than it breaks. With only 596 questions, small differences are noise, and
-# Optuna on a small set can overfit; the nested check is what keeps that honest. All three are written as
-# separate files so you can also submit them yourself.
-#
-# **Attach (Add Input):** the competition data; the teammate's `31b-pipeline` dataset (test logits); the output or
-# dataset with the held-out files (`gemma4-31b-tiled__train__…npz`, `ckpt_31b_heldout.npz`); every member's
-# held-out (`…__train__…`) and test (`…__test__…`) prediction files. A model is used only if both are found.
-# Accelerator: none needed.
+# **Attach (Add Input):** the competition data, and the held-out (`…__train__…`) + test (`…__test__…`) files of:
+# `gemma4-31b-ft-tiled`, `qwen3.5-9b-ft-e3`, `qwen3.5-9b-ftx-e3`, `qwen9b-dora-e3-rot5` (`__bn__rev__`, 5 orders);
+# optionally the base 31B (`gemma4-31b-tiled__train__…npz`, `ckpt_31b_heldout.npz`, his `31b-pipeline` test logits).
+# A model is used only if both its held-out and test files are found. Accelerator: none.
 
 # %% Settings
-USE_BASE_31B = True       # False = Stage-2 style: no base 31B (Stage 2 can only afford ONE 31B: the fine-tuned one)
+USE_BASE_31B = True       # also load the teammate's BASE tiled 31B (only used if a recipe below includes "31b_tiled")
 MEMBERS = {   # name: (held-out file pattern, test file pattern); searched anywhere under /kaggle/input
     "31b_ft_tiled":   ("gemma4-31b-ft-tiled__train__*.npz", "gemma4-31b-ft-tiled__test__*.npz"),   # ft31_tiled_pipeline
     "31b_ft":         ("gemma4-31b-ft-full560__train__*.npz", "gemma4-31b-ft-full560__test__*.npz|test_probs_gemma31b_ft.csv"),
-    "qwen_dora_rot5": ("qwen9b-dora-e3-rot5__train__bn__rev__*.npz", "qwen9b-dora-e3-rot5__test__bn__rev__*.npz"),
-    "qwen_ft_e3":     ("qwen3.5-9b-ft-e3__train__*.npz", "qwen3.5-9b-ft-e3__test__*.npz"),
+    "qwen_ft_e3":     ("qwen3.5-9b-ft-e3__train__*.npz", "qwen3.5-9b-ft-e3__test__*.npz"),          # teammate, 1 order
+    "qwen_ftx_e3":    ("qwen3.5-9b-ftx-e3__train__*.npz", "qwen3.5-9b-ftx-e3__test__*.npz"),        # teammate, curated extra
+    "qwen_dora_rot5": ("qwen9b-dora-e3-rot5__train__bn__rev__*.npz", "qwen9b-dora-e3-rot5__test__bn__rev__*.npz"),  # ours, 5 orders
     "26b":            ("gemma4-26b-a4b__train__*.npz", "gemma4-26b-a4b__test__*.npz"),
 }
-USE_TEXT_MEMBER = True    # his TF-IDF text model as its own member (else his fixed 0.05 tie-break inside the 31B)
-W_TEXT_FIXED = 0.05       # used only when the text model is not a separate member
-CV_SEEDS = 5              # repeats of 5-fold CV for the plain comparison
+# averaged members: the mean of the listed members' log-probs, used as ONE member (his 0.8804 trick "qwen3.5-9b-ft-avg2")
+AVERAGES = {
+    "qwen_avg2": ["qwen_ft_e3", "qwen_ftx_e3"],                      # exactly his
+    "qwen_avg3": ["qwen_ft_e3", "qwen_ftx_e3", "qwen_dora_rot5"],    # his + our 5-order Qwen
+}
+# recipes = which members go into the stacker. The FIRST one is the baseline (his 0.8804 submission); another
+# recipe replaces it only if it is better by MIN_GAIN on the held-out CV AND fixes more questions than it breaks.
+RECIPES = {
+    "his_0.8804":             ["31b_ft_tiled", "qwen_avg2"],
+    "avg3 (+5-order qwen)":   ["31b_ft_tiled", "qwen_avg3"],
+    "avg2 + rot5 separate":   ["31b_ft_tiled", "qwen_avg2", "qwen_dora_rot5"],
+    "3 qwens separate":       ["31b_ft_tiled", "qwen_ft_e3", "qwen_ftx_e3", "qwen_dora_rot5"],
+    "avg3 + text":            ["31b_ft_tiled", "qwen_avg3", "text"],
+    "avg3 + base 31b":        ["31b_ft_tiled", "qwen_avg3", "31b_tiled"],
+    "avg3 + base 31b + text": ["31b_ft_tiled", "qwen_avg3", "31b_tiled", "text"],
+    "his_0.8804 + base 31b":  ["31b_ft_tiled", "qwen_avg2", "31b_tiled"],
+}
+RECIPE_SEEDS = 20         # repeats of 5-fold CV for the recipe comparison (his number)
+FORCE_RECIPE = None       # e.g. "avg3 (+5-order qwen)" to skip the automatic choice
+W_TEXT_FIXED = 0.05       # only for the base 31B when its raw logits are missing (text tie-break already inside)
+CV_SEEDS = 5              # repeats of 5-fold CV for the leave-one-out table
 N_TRIALS = 40             # Optuna trials per tuning run
 OUTER_SEEDS = 2           # repeats of the outer 5-fold loop for the nested (honest) check
-MIN_GAIN = 0.005          # another method must beat `linear` by this much on the nested check (≈ 3 questions)
+MIN_GAIN = 0.005          # a recipe / method must beat the baseline by this much (≈ 3 of 596 questions)
 FINAL_METHOD = "auto"     # "auto" | "linear" | "optuna_linear" | "lgbm_mono"
-PREVIOUS_SUBMISSION = None   # e.g. "submission_0.8668.csv" (searched under /kaggle/input): counts changed answers
+PREVIOUS_SUBMISSION = None   # e.g. "submission_0.8804.csv" (searched under /kaggle/input): counts changed answers
 SEED = 42
 
 # %% Setup
@@ -217,60 +228,8 @@ def text_model():
 TXT_TRAIN, TXT_TEST = text_model()
 txt_held = np.stack([TXT_TRAIN[i] for i in HELD])
 
-# %% Members: held-out + test log-probs for every model that has both
-H, T, NAMES = [], [], []
-
-
-def add(name, Lh, Lt):
-    H.append(lsm(Lh)); T.append(lsm(Lt)); NAMES.append(name)
-    print(f"   + {name:16s} held-out alone {np.mean(H[-1].argmax(1) == y_all[va]):.4f}")
-
-
-print("members:")
-# the teammate's tiled 31B: raw logits (held-out checkpoint + his test logits) if available, else the combined file
-f_t31 = find("gemma4-31b-tiled__train__*.npz") if USE_BASE_31B else None
-f_ck, f_tta5 = find("ckpt_31b_heldout.npz"), find("gemma4_31b_test_tiled_tta5_logits.npy")
-if not USE_BASE_31B:
-    print("   (base 31B left out: USE_BASE_31B = False)")
-elif f_t31 and f_ck and f_tta5:
-    ck_ids, _ = read_npz(f_t31)                     # the checkpoint rows follow this file's id order
-    Lt_ck = load_ckpt_Lt(f_ck)
-    assert len(Lt_ck) == len(ck_ids), "ckpt_31b_heldout.npz and the tiled .npz come from different runs"
-    pos = {i: k for k, i in enumerate(ck_ids)}
-    raw_h, raw_t = Lt_ck[[pos[i] for i in HELD]], np.load(f_tta5).astype(np.float64)
-    assert raw_t.shape == (len(TEST), 5), raw_t.shape
-    if USE_TEXT_MEMBER:
-        add("31b_tiled", raw_h, raw_t)
-    else:
-        add("31b_tiled+text", raw_h + W_TEXT_FIXED * txt_held, raw_t + W_TEXT_FIXED * TXT_TEST)
-elif f_t31 and find("gemma4-31b-tiled__test__*.npz"):
-    print("   (raw 31B logits not found: using the combined tiled file, text tie-break already inside)")
-    add("31b_tiled+text", load_member(f_t31, HELD), load_member(find("gemma4-31b-tiled__test__*.npz"), TEST))
-else:
-    raise SystemExit("USE_BASE_31B = True needs the teammate's tiled 31B files: gemma4-31b-tiled__train__*.npz plus either "
-                     "ckpt_31b_heldout.npz + gemma4_31b_test_tiled_tta5_logits.npy or gemma4-31b-tiled__test__*.npz")
-for name, (ph, pt) in MEMBERS.items():
-    if name == "31b_ft" and "31b_ft_tiled" in NAMES:
-        print("   - 31b_ft           not used: the fine-tuned tiled run already contains its first look")
-        continue
-    fh, ft = find(ph), find(pt)
-    if not fh or not ft:
-        print(f"   - {name:16s} not used: {'held-out' if not fh else 'test'} file not found ({ph if not fh else pt})")
-        continue
-    Lh, Lt = load_member(fh, HELD), load_member(ft, TEST)
-    if Lh is not None and Lt is not None:
-        add(name, Lh, Lt)
-if USE_TEXT_MEMBER:
-    add("text", txt_held, TXT_TEST)
-assert NAMES and NAMES[0] != "text", "no 31B member found: attach the 31B files"
-H, T = np.stack(H), np.stack(T)          # (M, 596, 5), (M, n_test, 5)
-y = y_all[va]
-M = len(NAMES)
-print(f"{M} members: {NAMES}")
-
-
 # %% Method 1/2: the calibrated linear stacker (weights ≥ 0 → monotonic), optionally regularised
-def fit_linear(X, yy, use=None, lam=0.0, bias=True, temp=True):
+def fit_linear(X, yy, use=None, lam=0.0, bias=True, temp=True, names=None):
     """X (M, N, 5). Temperature per member (fitted alone), then weights a ≥ 0 + letter biases by penalised NLL.
     lam pulls the weights towards their mean (λ·Σ(a−ā)²). Returns a predict function giving log-scores."""
     use = list(range(len(X))) if use is None else list(use)
@@ -291,7 +250,7 @@ def fit_linear(X, yy, use=None, lam=0.0, bias=True, temp=True):
 
     def predict(Xn):
         return lsm(np.tensordot(a, np.stack([lsm(Xn[k] / t) for k, t in zip(use, Ts)]), 1) + b)
-    predict.info = dict(members=[NAMES[k] for k in use], weights=np.round(a, 3).tolist(),
+    predict.info = dict(members=[(names or NAMES)[k] for k in use], weights=np.round(a, 3).tolist(),
                         temperatures=np.round(Ts, 2).tolist(), letter_bias=np.round(b, 2).tolist())
     return predict
 
@@ -392,7 +351,6 @@ def fit_lgbm_mono(X, yy, seed=SEED):
     return fit_lgbm(X, yy, tune_lgbm(X, yy, seed) if optuna else LGB_DEFAULT)
 
 
-# %% Honest comparison on the 596 held-out questions
 def mcnemar(base_ok, new_ok):
     from math import comb
     f, b = int((~base_ok & new_ok).sum()), int((base_ok & ~new_ok).sum())
@@ -401,6 +359,105 @@ def mcnemar(base_ok, new_ok):
     return f, b, p
 
 
+# %% Members: held-out + test log-probs for every model that has both
+POOL = {}   # name -> (held-out (596, 5), test (n_test, 5)) log-probs
+
+
+def add(name, Lh, Lt):
+    POOL[name] = (lsm(Lh), lsm(Lt))
+    print(f"   + {name:16s} held-out alone {np.mean(POOL[name][0].argmax(1) == y_all[va]):.4f}")
+
+
+print("members:")
+for name, (ph, pt) in MEMBERS.items():
+    fh, ft = find(ph), find(pt)
+    if not fh or not ft:
+        print(f"   - {name:16s} not used: {'held-out' if not fh else 'test'} file not found ({ph if not fh else pt})")
+        continue
+    Lh, Lt = load_member(fh, HELD), load_member(ft, TEST)
+    if Lh is not None and Lt is not None:
+        add(name, Lh, Lt)
+# the teammate's BASE tiled 31B: raw logits (held-out checkpoint + his test logits) if available, else the combined file
+f_t31 = find("gemma4-31b-tiled__train__*.npz") if USE_BASE_31B else None
+f_ck, f_tta5 = find("ckpt_31b_heldout.npz"), find("gemma4_31b_test_tiled_tta5_logits.npy")
+if f_t31 and f_ck and f_tta5:
+    ck_ids, _ = read_npz(f_t31)                     # the checkpoint rows follow this file's id order
+    Lt_ck = load_ckpt_Lt(f_ck)
+    assert len(Lt_ck) == len(ck_ids), "ckpt_31b_heldout.npz and the tiled .npz come from different runs"
+    pos = {i: k for k, i in enumerate(ck_ids)}
+    raw_t = np.load(f_tta5).astype(np.float64)
+    assert raw_t.shape == (len(TEST), 5), raw_t.shape
+    add("31b_tiled", Lt_ck[[pos[i] for i in HELD]], raw_t)
+elif f_t31 and find("gemma4-31b-tiled__test__*.npz"):
+    print("   (base 31B: raw logits not found, using the combined tiled file; its 0.05 text tie-break is inside)")
+    add("31b_tiled", load_member(f_t31, HELD), load_member(find("gemma4-31b-tiled__test__*.npz"), TEST))
+elif USE_BASE_31B:
+    print("   - 31b_tiled        not used: base tiled 31B files not found")
+add("text", txt_held, TXT_TEST)
+for name, parts in AVERAGES.items():
+    if all(p in POOL for p in parts):
+        add(name, np.mean([POOL[p][0] for p in parts], 0), np.mean([POOL[p][1] for p in parts], 0))
+    else:
+        print(f"   - {name:16s} not built: missing {[p for p in parts if p not in POOL]}")
+assert "31b_ft_tiled" in POOL or "31b_ft" in POOL, "no fine-tuned 31B found: attach the ft31_tiled_pipeline outputs"
+if "31b_ft_tiled" not in POOL:   # fall back to the first look only
+    print("   (no tiled fine-tuned 31B: recipes use the fine-tuned first look 31b_ft instead)")
+    RECIPES = {k: ["31b_ft" if m == "31b_ft_tiled" else m for m in v] for k, v in RECIPES.items()}
+y = y_all[va]
+
+
+# %% Which recipe? 20-seed CV of the calibrated stacker on the 596 held-out questions (his check)
+def stack_oof(names, seeds):
+    X = np.stack([POOL[n][0] for n in names])
+    return cv_scores(lambda a, b: fit_linear(a, b, names=names), X, y, seeds=seeds)
+
+
+def write_csv(fname, S):
+    sub = pd.DataFrame({"id": TEST, "answer": [LETTERS[k] for k in S.argmax(1)]}).set_index("id").loc[sample["id"]]
+    sub = sub.reset_index()
+    assert len(sub) == len(sample) and sub["answer"].isin(LETTERS).all()
+    path = os.path.join(OUTPUT, fname)
+    sub.to_csv(path, index=False)
+    return sub, path
+
+
+usable = {k: v for k, v in RECIPES.items() if all(m in POOL for m in v)}
+for k, v in RECIPES.items():
+    if k not in usable:
+        print(f"recipe {k!r} skipped: missing {[m for m in v if m not in POOL]}")
+assert usable, "no recipe has all its members: attach the files listed above"
+base_name = next(iter(usable))
+print(f"\nrecipes (calibrated stacker, 5-fold CV × {RECIPE_SEEDS} seeds; baseline = {base_name!r}):")
+REC_OK = {}
+for rname, mem in usable.items():
+    S = stack_oof(mem, RECIPE_SEEDS)
+    REC_OK[rname] = S.argmax(1) == y
+    f, b, p = mcnemar(REC_OK[base_name], REC_OK[rname])
+    print(f"   {rname:26s} {REC_OK[rname].mean():.4f} | log-loss {nll(S / RECIPE_SEEDS, y):.4f}"
+          + ("" if rname == base_name else f" | vs baseline: fixed {f}, broken {b}, p={p:.2f}"))
+    X = np.stack([POOL[m][0] for m in mem])
+    pred = fit_linear(X, y, names=mem)
+    write_csv("submission_recipe_" + re.sub(r"[^A-Za-z0-9.]+", "_", rname).strip("_") + ".csv",
+              pred(np.stack([POOL[m][1] for m in mem])))
+best = base_name
+for rname in usable:
+    f, b, _ = mcnemar(REC_OK[base_name], REC_OK[rname])
+    gain = REC_OK[rname].mean() - REC_OK[base_name].mean()
+    if gain >= MIN_GAIN and f > b and gain > REC_OK[best].mean() - REC_OK[base_name].mean():
+        best = rname
+if FORCE_RECIPE:
+    assert FORCE_RECIPE in usable, f"FORCE_RECIPE {FORCE_RECIPE!r} is not usable: {list(usable)}"
+    best = FORCE_RECIPE
+print(f"recipe used below: {best!r}" + (" (FORCE_RECIPE)" if FORCE_RECIPE else
+      " (the baseline unless another recipe won by MIN_GAIN with more fixed than broken)"))
+NAMES = list(usable[best])
+H = np.stack([POOL[n][0] for n in NAMES])   # (M, 596, 5)
+T = np.stack([POOL[n][1] for n in NAMES])   # (M, n_test, 5)
+M = len(NAMES)
+print(f"{M} members: {NAMES}")
+
+
+# %% Honest comparison of combining methods on the chosen recipe
 print("\nsingle models and plain combinations (5-fold CV × %d seeds):" % CV_SEEDS)
 for k in range(M):
     print(f"   {NAMES[k]:28s} {np.mean(H[k].argmax(1) == y):.4f}")
@@ -444,12 +501,7 @@ print(f"\nsubmitting: {pick}" + (" (chosen by the nested check)" if FINAL_METHOD
 
 # %% Fit every method on all 596 questions, write the submissions, safety checks
 def write(name, S):
-    sub = pd.DataFrame({"id": TEST, "answer": [LETTERS[k] for k in S.argmax(1)]}).set_index("id").loc[sample["id"]]
-    sub = sub.reset_index()
-    assert len(sub) == len(sample) and sub["answer"].isin(LETTERS).all()
-    path = os.path.join(OUTPUT, f"submission_{name}.csv")
-    sub.to_csv(path, index=False)
-    return sub, path
+    return write_csv(f"submission_{name}.csv", S)
 
 
 FINAL = {}
@@ -465,14 +517,19 @@ sub, _ = write(pick, FINAL[pick])
 sub.to_csv(os.path.join(OUTPUT, "submission.csv"), index=False)
 
 problems = []
-print("\nsafety check — each member's agreement with the 31B on held-out vs test (misaligned files drop towards ~20%):")
-for k in range(1, M):
-    a_h, a_t = np.mean(H[0].argmax(1) == H[k].argmax(1)), np.mean(T[0].argmax(1) == T[k].argmax(1))
-    print(f"   {NAMES[k]:16s} held-out {a_h:.1%} | test {a_t:.1%}")
-    if abs(a_h - a_t) > 0.10:
-        problems.append(NAMES[k])
-print(f"   answers changed vs the 31B alone: {np.mean(chosen != T[0].argmax(1)):.1%} "
-      f"(held-out: {np.mean(NESTED[pick].argmax(1) != H[0].argmax(1)):.1%})")
+REF = "31b_ft_tiled" if "31b_ft_tiled" in POOL else "31b_ft"
+print(f"\nsafety check — each file's agreement with {REF} on held-out vs test (a misaligned or broken test file "
+      "drops towards ~20%; only members of the chosen recipe can stop the submission):")
+for name, (Lh, Lt) in POOL.items():
+    if name == REF:
+        continue
+    a_h, a_t = np.mean(POOL[REF][0].argmax(1) == Lh.argmax(1)), np.mean(POOL[REF][1].argmax(1) == Lt.argmax(1))
+    bad = abs(a_h - a_t) > 0.10
+    print(f"   {name:16s} held-out {a_h:.1%} | test {a_t:.1%}" + ("   <-- PROBLEM" if bad else ""))
+    if bad and name in NAMES:
+        problems.append(name)
+print(f"   answers changed vs {REF} alone: {np.mean(chosen != POOL[REF][1].argmax(1)):.1%} "
+      f"(held-out: {np.mean(NESTED[pick].argmax(1) != POOL[REF][0].argmax(1)):.1%})")
 for other in FINAL:
     if other != pick:
         print(f"   {pick} vs {other}: {int((chosen != FINAL[other].argmax(1)).sum())} test answers differ")
@@ -482,6 +539,6 @@ if PREVIOUS_SUBMISSION:
         old = pd.read_csv(fp).set_index("id")["answer"].reindex(sub["id"])
         print(f"   vs {os.path.basename(fp)}: {int((old.values != sub['answer'].values).sum())} of {len(sub)} answers differ")
 print("\nCHECK: OK — submit /kaggle/working/submission.csv" if not problems else
-      f"\nCHECK: STOP — {problems} agree with the 31B much less on test than on held-out: their test file is "
+      f"\nCHECK: STOP — {problems} agree with {REF} very differently on test than on held-out: their test file is "
       "probably misaligned or broken. Do not submit; send this output.")
 print(f"done in {(time.time() - T0) / 60:.1f} min")

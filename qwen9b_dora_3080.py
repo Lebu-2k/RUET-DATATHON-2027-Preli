@@ -542,7 +542,12 @@ def main():
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     if args.adapter:
         model = PeftModel.from_pretrained(model, args.adapter, is_trainable=args.mode != "score")
-        print(f"[adapter] loaded {args.adapter}", flush=True)
+        lb = [p for n, p in model.named_parameters() if "lora_B" in n]
+        live = sum(int(p.detach().abs().sum().item() > 0) for p in lb)
+        print(f"[adapter] loaded {args.adapter}: {live} of {len(lb)} lora_B weights non-zero", flush=True)
+        if args.mode == "score" and live == 0:
+            raise SystemExit("[adapter] every lora_B weight is zero: the adapter's layer names did not match this "
+                             "model, so it would score the BASE model. Stopping.")
     else:
         targets = lora_targets()
         print(f"[adapter] {args.adapter_type.upper()} r={args.rank} on {len(targets)} language-model layers "
