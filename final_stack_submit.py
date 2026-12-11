@@ -35,12 +35,15 @@ MEMBERS = {   # name: (held-out file pattern, test file pattern); searched anywh
     "qwen_ft_e3":     ("qwen3.5-9b-ft-e3__train__*.npz|qwen3.5-9b-ft-e3-*__train__*.npz", "qwen3.5-9b-ft-e3__test__*.npz|qwen3.5-9b-ft-e3-*__test__*.npz"),          # teammate, 1 order
     "qwen_ftx_e3":    ("qwen3.5-9b-ftx-e3__train__*.npz|qwen3.5-9b-ftx-e3-*__train__*.npz", "qwen3.5-9b-ftx-e3__test__*.npz|qwen3.5-9b-ftx-e3-*__test__*.npz"),        # teammate, curated extra
     "qwen_dora_rot5": ("qwen9b-dora-e3-rot5__train__bn__rev__*.npz", "qwen9b-dora-e3-rot5__test__bn__rev__*.npz"),  # ours, 5 orders
+    "qwen_ft_e3_rot5":  ("qwen3.5-9b-ft-e3-rot5__train__*.npz", "qwen3.5-9b-ft-e3-rot5__test__*.npz"),    # his, rescored, 5 orders
+    "qwen_ftx_e3_rot5": ("qwen3.5-9b-ftx-e3-rot5__train__*.npz", "qwen3.5-9b-ftx-e3-rot5__test__*.npz"),  # his, rescored, 5 orders
     "26b":            ("gemma4-26b-a4b__train__*.npz", "gemma4-26b-a4b__test__*.npz"),
 }
 # averaged members: the mean of the listed members' log-probs, used as ONE member (his 0.8804 trick "qwen3.5-9b-ft-avg2")
 AVERAGES = {
     "qwen_avg2": ["qwen_ft_e3", "qwen_ftx_e3"],                      # exactly his
     "qwen_avg3": ["qwen_ft_e3", "qwen_ftx_e3", "qwen_dora_rot5"],    # his + our 5-order Qwen
+    "qwen_avg3_rot5": ["qwen_ft_e3_rot5", "qwen_ftx_e3_rot5", "qwen_dora_rot5"],   # all three Qwens with 5 orders
 }
 # recipes = which members go into the stacker. The FIRST one is the baseline (his 0.8804 submission); another
 # recipe replaces it only if it is better by MIN_GAIN on the held-out CV AND fixes more questions than it breaks.
@@ -53,6 +56,8 @@ RECIPES = {
     "avg3 + base 31b":        ["31b_ft_tiled", "qwen_avg3", "31b_tiled"],
     "avg3 + base 31b + text": ["31b_ft_tiled", "qwen_avg3", "31b_tiled", "text"],
     "his_0.8804 + base 31b":  ["31b_ft_tiled", "qwen_avg2", "31b_tiled"],
+    "avg3 all 5-order":       ["31b_ft_tiled", "qwen_avg3_rot5"],
+    "avg3 all 5-order + text": ["31b_ft_tiled", "qwen_avg3_rot5", "text"],
 }
 RECIPE_SEEDS = 20         # repeats of 5-fold CV for the recipe comparison (his number)
 FORCE_RECIPE = None       # e.g. "avg3 (+5-order qwen)" to skip the automatic choice
@@ -100,7 +105,8 @@ except ImportError:
 def find(pattern):
     """First file matching any of the |-separated patterns, anywhere under INPUT (ignores .ipynb checkpoints)."""
     for pat in pattern.split("|"):
-        hits = sorted(h for h in glob.glob(os.path.join(INPUT, "**", pat), recursive=True) if ".ipynb_checkpoints" not in h)
+        hits = sorted(h for h in glob.glob(os.path.join(INPUT, "**", pat), recursive=True) if ".ipynb_checkpoints" not in h
+                      and ("rot5" in pat or "rot5" not in os.path.basename(h)))   # 5-order files only for 5-order members
         if hits:
             return hits[0]
     return None
