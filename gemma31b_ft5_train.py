@@ -125,6 +125,30 @@ import sys
 import time
 from pathlib import Path
 
+_CHECK = ("import transformers, peft, accelerate, bitsandbytes, kagglehub, huggingface_hub.file_download; "
+          "from transformers import AutoModelForImageTextToText; "
+          "v = tuple(int(x) for x in transformers.__version__.split('.')[:2]); assert v >= (5, 17), v")
+
+
+def ensure_packages():
+    """Install only what is missing (no blanket upgrade: `pip -U` once left huggingface_hub half-upgraded, with files
+    from two versions). Every check runs in a fresh Python, so nothing half-imported is cached here."""
+    ok = lambda: subprocess.run([sys.executable, "-c", _CHECK], capture_output=True).returncode == 0
+    pip = lambda *a: subprocess.run([sys.executable, "-m", "pip", "install", "-q", *a], check=False)
+    if ok():
+        return
+    pip("transformers>=5.17.0", "accelerate", "bitsandbytes", "peft>=0.17", "kagglehub")
+    if not ok():   # repair a mixed huggingface_hub install: reinstall its own files, same version, no dependencies
+        from importlib.metadata import version
+        pip("--force-reinstall", "--no-deps", f"huggingface_hub=={version('huggingface_hub')}")
+    if not ok():
+        pip("--force-reinstall", "transformers>=5.17.0", "huggingface_hub", "peft>=0.17")
+    r = subprocess.run([sys.executable, "-c", _CHECK], capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError("packages still broken after repair: " + r.stderr[-1500:])
+    print("packages ready")
+
+
 RUN_START = time.time()
 DEADLINE = RUN_START + TIME_BUDGET_H * 3600
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -133,8 +157,7 @@ if MODEL_SOURCE == "hf":
     os.environ["HF_HOME"] = HF_CACHE_DIR
     for k in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
         os.environ.pop(k, None)
-    subprocess.run([sys.executable, "-m", "pip", "install", "-qU", "transformers>=5.17.0", "accelerate",
-                    "bitsandbytes", "peft>=0.17", "kagglehub"], check=False)
+    ensure_packages()
 elif MODEL_SOURCE == "kaggle":
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1")
 
