@@ -14,7 +14,7 @@
 # | **Hard-question replay**: questions answered wrong in an epoch come back once more next epoch (≤ 300, different order and view) | more practice where it is needed, capped so noisy questions cannot dominate |
 # | **The whole curated set, efficiently** (run #2: +0.5 points with 2,000 random ones) | ranked by similarity to the competition questions and split into one part per epoch, so the 5 epochs see every one of the ~13,500 exactly once; an extra question the model already answers with ≥ 90% gets no backward pass (≈ ⅓ of the cost), so the time goes to the ones it still gets wrong |
 # | **Model soup of the last 3 epochs, exact** | the three adapters are joined side by side (rank 3 × 32), which is *exactly* the average of their weight changes (averaging the two LoRA matrices separately is not); usually steadier than any one epoch, and costs no inference time |
-# | **8-bit AdamW, label smoothing 0.05** | the optimiser for 4× more adapter weights fits on a T4; slightly softer probabilities stack better |
+# | **fp32 AdamW on the CPU, label smoothing 0.05** | the optimiser state for 4× more adapter weights takes no GPU memory and no bitsandbytes kernels (the paged 8-bit one gave NaN weights); slightly softer probabilities stack better |
 # | **Optional teacher** (`TEACHER = True`): our ensemble's answers on the test questions as soft targets | see "Continuing after epoch 5" below |
 #
 # ## Sessions
@@ -24,6 +24,10 @@
 # stopped: same question order, optimiser state and learning-rate schedule. The step-2 printout gives the measured
 # speed and the number of sessions the whole run needs (expect ≈ 5 sessions; decide after the first 20 minutes
 # whether to set `EXTRA_PER_EPOCH` to a number (e.g. 1500: the most relevant 1,500 of each epoch's part) or lower `EPOCHS`, and do not change the settings after that).
+#
+# **It stops itself instead of wasting GPU hours** if training breaks: 24 non-finite losses in a row, > 25% non-finite
+# or training accuracy < 0.35 over 25 steps, or inf/NaN gradients in > 20% of the steps. Periodic saves happen only
+# right after a passed check, a NaN adapter is never saved, and an earlier broken output is ignored when continuing.
 #
 # ## Continuing after epoch 5 (and testing the ensemble as a teacher)
 # Yes: a finished run can be continued from any saved epoch. Set `INIT_FROM = "ft5:e5"`, a new `RUN_NAME`, and
@@ -110,6 +114,8 @@ MAX_MEMORY = {0: "9.5GiB", 1: "14GiB"}    # model weights per GPU. GPU 0 also ho
                                           # vision tower, and peaked at 12.9 of 14.6 GB with 10.5 (out of memory)
 CPU_OFFLOAD_GIB = 24
 LIMIT_TRAIN = None              # e.g. 40 for a dry run
+HEALTH_MIN_ACC = 0.35           # stop the session if training accuracy over 25 steps falls below this (broken run;
+                                # the model starts at ≈ 0.8, guessing is 0.2). None = no check
 
 import json as _json, os as _os  # noqa: E401  (tests override settings with FT5_SETTINGS='{"EPOCHS": 2, ...}')
 globals().update(_json.loads(_os.environ.get("FT5_SETTINGS", "{}")))
@@ -573,6 +579,14 @@ def letter_logits(rows, view, soft, perms=None, rng=None):
 
 
 # %% Checkpoints: continue this run, start from another run's epoch, or start fresh
+def _adapter_finite(d):
+    f = Path(d) / "adapter_model.safetensors"
+    if not f.is_file():
+        return True
+    from safetensors.torch import load_file
+    return all(bool(torch.isfinite(t.float()).all()) for t in load_file(f).values())
+
+
 def states(run):
     out = []
     for p in rg("train_state.json") + ([OUTPUT / "train_state.json"] if (OUTPUT / "train_state.json").is_file() else []):
@@ -581,6 +595,9 @@ def states(run):
         except ValueError:
             continue
         if s.get("run_name") == run:
+            if not _adapter_finite(p.parent / "latest"):
+                print(f"WARNING: {p.parent} skipped: its latest/ adapter contains NaN/inf (a broken earlier session)")
+                continue
             out.append((s.get("seen", 0), s.get("epoch", 0), p.parent, s))
     return sorted(out, key=lambda t: (t[1], t[0]))
 
@@ -685,24 +702,27 @@ assert _kinds, "no trainable parameters — target names did not match"
 if TARGETS == "all" and not INIT_FROM and not RESUME_DIR:
     assert {"gate_proj", "up_proj", "down_proj"} <= set(_kinds), "MLP layers not adapted: check TARGET_RE"
 params = [p for p in model.parameters() if p.requires_grad]
-try:
-    import bitsandbytes as bnb
-    assert HAS_CUDA
-    optimizer = bnb.optim.AdamW8bit(params, lr=LR, weight_decay=0.0)   # NOT the paged one: with the model split
-    OPT_NAME = "AdamW8bit"                                             # over 2 GPUs it turned the weights into NaN
-except (ImportError, AssertionError, AttributeError):
-    optimizer = torch.optim.AdamW(params, lr=LR, weight_decay=0.0)
-    OPT_NAME = "AdamW"
-scaler = torch.amp.GradScaler("cuda", enabled=HAS_CUDA)
+# The optimiser runs on the CPU in fp32: plain torch AdamW (the maths runs #1/#2 trained with), on a CPU master copy of
+# the adapter. Its state takes no GPU memory, and bitsandbytes' 8-bit optimisers (the paged one turned the weights
+# into NaN with the model split over 2 GPUs) are not used. Costs ≈ 1–2 s per optimiser step (≈ 2% of a step).
+_pin = HAS_CUDA
+MASTER = [p.detach().to("cpu", torch.float32, copy=True) for p in params]
+for m in MASTER:
+    if _pin:
+        m.data = m.data.pin_memory()
+    m.grad = torch.zeros_like(m, pin_memory=_pin) if _pin else torch.zeros_like(m)
+optimizer = torch.optim.AdamW(MASTER, lr=LR, weight_decay=0.0, foreach=True)
+OPT_NAME = "AdamW fp32 on CPU"
+STATE.setdefault("loss_scale", 4096.0)     # dynamic fp16 loss scale (as GradScaler, but on the CPU copy)
+STATE.setdefault("scale_good", 0)
 if RESUME_DIR and (RESUME_DIR / "latest" / "optim.pt").is_file():
     try:
         ck = torch.load(RESUME_DIR / "latest" / "optim.pt", map_location="cpu", weights_only=False)
-        optimizer.load_state_dict(ck["optim"])
-        scaler.load_state_dict(ck["scaler"])
+        optimizer.load_state_dict(ck["cpu_adamw"])
         print("optimiser state restored")
     except Exception as e:  # noqa: BLE001
         print(f"WARNING: optimiser state not restored ({type(e).__name__}: {e}); continuing with fresh moments")
-print(f"optimiser {OPT_NAME}")
+print(f"optimiser {OPT_NAME}: {sum(m.numel() for m in MASTER) / 1e6:.0f} M trainable values")
 
 # %% The plan: which questions, in which epoch, with which answer position and view
 POOLS = {"comp": FIT, "hard": FIT, "extra": EXTRA, "pseudo": PSEUDO}
@@ -769,11 +789,13 @@ def save_state():
 
 
 def save_latest():
+    if not all_finite(MASTER):
+        raise RuntimeError("refusing to save: the adapter has NaN/inf values")
     model.save_pretrained(OUTPUT / "latest", selected_adapters=["default"])
     if (OUTPUT / "latest" / "default").is_dir():     # older peft nests non-default names; keep a flat folder
         for f in (OUTPUT / "latest" / "default").iterdir():
             shutil.move(str(f), OUTPUT / "latest" / f.name)
-    torch.save({"optim": optimizer.state_dict(), "scaler": scaler.state_dict()}, OUTPUT / "latest" / "optim.pt")
+    torch.save({"cpu_adamw": optimizer.state_dict()}, OUTPUT / "latest" / "optim.pt")
     save_state()
 
 
@@ -811,43 +833,49 @@ def score(ids, tag, soft, bs=2, stop_at=None):
 acc_of = lambda tag, ids: float(np.mean([np.argmax(STORE[(i, tag)]) == GOLD[i] for i in ids if (i, tag) in STORE]))
 
 # %% Training
+def all_finite(ts):
+    return all(bool(torch.isfinite(t).all()) for t in ts)
+
+
 def opt_step():
-    """One optimiser step. The fp16 loss scaler skips the first few (overflow while it calibrates), so the optimiser's
-    state is created at the first real step: on an out-of-memory error there, free the cache and retry once."""
-    if not any(p.grad is not None for p in params):
-        # every question of this group was an easy extra (no backward pass): nothing to apply. The scaler cannot
-        # step without gradients, so skip the step; the learning-rate schedule still advances
-        STATE["empty_steps"] = STATE.get("empty_steps", 0) + 1
-        STATE["opt_steps"] += 1
-        return
-    for g in optimizer.param_groups:
-        g["lr"] = lr_at(STATE["opt_steps"])
-    scaler.unscale_(optimizer)
-    torch.nn.utils.clip_grad_norm_(params, 1.0)
-    backup = [p.detach().to("cpu", copy=True) for p in params]   # ~1 GB, <1% of a step's time
-    for attempt in (1, 2):
-        try:
-            scaler.step(optimizer)
-            break
-        except torch.cuda.OutOfMemoryError:
-            free_gpu()
-            if attempt == 2:
-                STATE["oom_steps"] = STATE.get("oom_steps", 0) + 1
-                print(f"WARNING: optimiser step {STATE['opt_steps']} skipped (out of GPU memory)")
-    scaler.update()
-    optimizer.zero_grad(set_to_none=True)
-    if not all(bool(torch.isfinite(p).all()) for p in params):
-        # a step must never leave NaN/inf in the adapter: undo it and restart the optimiser's moments
-        with torch.no_grad():
-            for p, b in zip(params, backup):
-                p.copy_(b.to(p.device))
-        optimizer.state.clear()
-        STATE["nan_steps"] = STATE.get("nan_steps", 0) + 1
-        print(f"WARNING: optimiser step {STATE['opt_steps']} produced non-finite weights: undone "
-              f"({STATE['nan_steps']} so far)")
-        if STATE["nan_steps"] > 3:
-            raise RuntimeError("repeated non-finite optimiser steps: lower LR")
+    """One optimiser step on the CPU copy: unscale the gradients, skip the step if any is inf/NaN (fp16 overflow:
+    the loss scale halves, as GradScaler does), clip, AdamW, copy the new weights to the GPUs. A step can never put
+    NaN/inf into the adapter."""
     STATE["opt_steps"] += 1
+    if not any(p.grad is not None for p in params):
+        # every question of this group was an easy extra (no backward pass): nothing to apply; the schedule advances
+        STATE["empty_steps"] = STATE.get("empty_steps", 0) + 1
+        return
+    inv = 1.0 / STATE["loss_scale"]
+    for p, m in zip(params, MASTER):
+        if p.grad is None:
+            m.grad.zero_()
+        else:
+            m.grad.copy_(p.grad, non_blocking=_pin)
+    if _pin:
+        for d in range(N_GPU):              # every GPU: the copies run on each parameter's own device
+            torch.cuda.synchronize(d)
+    for p in params:
+        p.grad = None
+    torch._foreach_mul_([m.grad for m in MASTER], inv)
+    if not all_finite(m.grad for m in MASTER):
+        STATE["loss_scale"] = max(1.0, STATE["loss_scale"] / 2)
+        STATE["scale_good"] = 0
+        STATE["overflow_steps"] = STATE.get("overflow_steps", 0) + 1
+        return
+    STATE["scale_good"] += 1
+    if STATE["scale_good"] % 500 == 0:
+        STATE["loss_scale"] = min(2.0 ** 16, STATE["loss_scale"] * 2)
+    for g in optimizer.param_groups:
+        g["lr"] = lr_at(STATE["opt_steps"] - 1)
+    torch.nn.utils.clip_grad_norm_(MASTER, 1.0)
+    optimizer.step()
+    with torch.no_grad():
+        for p, m in zip(params, MASTER):
+            p.copy_(m, non_blocking=_pin)
+    if _pin:
+        for d in range(N_GPU):              # every GPU: the copies run on each parameter's own device
+            torch.cuda.synchronize(d)
 
 
 mem = lambda: ", ".join(f"GPU{d} {torch.cuda.max_memory_allocated(d) / 2**30:.1f} GB" for d in range(N_GPU))
@@ -857,10 +885,12 @@ QUICK_SEC = 3.0 * len(EVAL_QUICK)
 run_loss = run_hit = run_n = 0.0
 t_start, last_save, n_timed, sec = time.time(), time.time(), 0, None
 model.train()
-optimizer.zero_grad(set_to_none=True)
+for _p in params:
+    _p.grad = None
 stopped = False
 SEEN0 = STATE["seen"]
 bad_streak = 0
+win_seen0, win_skip0 = STATE["seen"], STATE["skipped"]
 assert all(bool(torch.isfinite(p).all()) for p in params), "the adapter loaded with non-finite weights"
 while STATE["epoch"] <= LAST_EPOCH and not stopped:
     e = STATE["epoch"]
@@ -880,7 +910,7 @@ while STATE["epoch"] <= LAST_EPOCH and not stopped:
         j = STATE["pos"]
         kind, idx = plan[j]
         row, view, perm, (ttype, target), rng = example(e, j, kind, idx)
-        loss = None
+        loss = lg = logp = None
         for v in ([view, "full"] if view != "full" else ["full"]):
             try:
                 lg = letter_logits([row], v, TRAIN_SOFT, [perm], rng)
@@ -897,14 +927,16 @@ while STATE["epoch"] <= LAST_EPOCH and not stopped:
                 if easy:
                     STATE["easy_skipped"] = STATE.get("easy_skipped", 0) + 1   # no backward pass: ≈ ⅓ of the cost
                 elif torch.isfinite(loss):
-                    scaler.scale(loss / GRAD_ACCUM).backward()
+                    (loss * (STATE["loss_scale"] / GRAD_ACCUM)).backward()
                 break
             except torch.cuda.OutOfMemoryError:
-                loss = None
+                loss = lg = logp = None
                 STATE["oom"] += 1
                 free_gpu()
-        if loss is not None and torch.isfinite(loss):
-            run_loss += loss.item()
+        loss = None if loss is None else float(loss.detach())   # drops the graph (an easy question has no backward)
+        lg = logp = None
+        if loss is not None and math.isfinite(loss):
+            run_loss += loss
             run_hit += hit
             run_n += 1
             if kind == "comp" and not hit:
@@ -917,7 +949,7 @@ while STATE["epoch"] <= LAST_EPOCH and not stopped:
                 raise RuntimeError(f"{bad_streak} questions in a row gave a non-finite loss; adapter weights are "
                                    f"{'finite: the forward pass overflows in fp16' if fin else 'NOT finite'}. "
                                    "Nothing was saved from this state.")
-        if loss is not None and torch.isfinite(loss):
+        if loss is not None and math.isfinite(loss):
             bad_streak = 0
         STATE["pos"] = j + 1
         STATE["seen"] += 1
@@ -935,17 +967,35 @@ while STATE["epoch"] <= LAST_EPOCH and not stopped:
                           f"(≈ {per_sess:.0f} questions per session). Memory: "
                           + mem())
             if STATE["opt_steps"] % 25 == 0:
+                win_q = STATE["seen"] - win_seen0
+                win_skip = STATE["skipped"] - win_skip0
                 LOG.append(dict(epoch=e, step=STATE["opt_steps"], seen=STATE["seen"], hours=round(hours(), 3),
                                 loss=run_loss / max(run_n, 1), train_acc=run_hit / max(run_n, 1),
-                                lr=lr_at(STATE["opt_steps"]), skipped=STATE["skipped"], oom=STATE["oom"]))
+                                lr=lr_at(STATE["opt_steps"]), skipped=STATE["skipped"], oom=STATE["oom"],
+                                overflow_steps=STATE.get("overflow_steps", 0), loss_scale=STATE["loss_scale"]))
                 print(f"  epoch {e} step {LOG[-1]['step']}/{TOTAL_STEPS}: loss {LOG[-1]['loss']:.3f}, "
-                      f"train accuracy {LOG[-1]['train_acc']:.2f}, lr {LOG[-1]['lr']:.1e}"
+                      f"train accuracy {LOG[-1]['train_acc']:.2f} on {int(run_n)}, lr {LOG[-1]['lr']:.1e}"
+                      + (f", {win_skip} non-finite" if win_skip else "")
+                      + f", overflow-skipped steps {STATE.get('overflow_steps', 0)}"
                       + (f" | peak memory {mem()}" if STATE["opt_steps"] % 100 == 0 else ""))
                 pd.DataFrame(LOG).to_csv(OUTPUT / "train_log.csv", index=False)
+                # health check: stop at once (instead of burning GPU hours) if training has visibly broken. The model
+                # starts at ≈ 0.8 training accuracy; 0.2 is guessing. The last save (≤ SAVE_EVERY_MIN old) is kept.
+                broken = None
+                if win_q >= 10 * GRAD_ACCUM and win_skip > 0.25 * win_q:
+                    broken = f"{win_skip} of the last {win_q} questions gave a non-finite loss"
+                elif HEALTH_MIN_ACC and run_n >= 10 * GRAD_ACCUM and STATE["opt_steps"] > WARMUP_STEPS and run_hit / run_n < HEALTH_MIN_ACC:
+                    broken = f"training accuracy fell to {run_hit / run_n:.2f} (loss {run_loss / run_n:.2f})"
+                elif STATE.get("overflow_steps", 0) > 50 and STATE.get("overflow_steps", 0) > 0.2 * STATE["opt_steps"]:
+                    broken = f"{STATE['overflow_steps']} of {STATE['opt_steps']} steps had inf/NaN gradients"
+                if broken:
+                    raise RuntimeError(f"training is broken: {broken}. Stopped to save GPU time; the last saved "
+                                       "state (latest/) passed this check. Lower LR before continuing.")
                 run_loss = run_hit = run_n = 0.0
-            if time.time() - last_save > SAVE_EVERY_MIN * 60:
-                save_latest()
-                last_save = time.time()
+                win_seen0, win_skip0 = STATE["seen"], STATE["skipped"]
+                if time.time() - last_save > SAVE_EVERY_MIN * 60:   # only right after a passed health check
+                    save_latest()
+                    last_save = time.time()
     bar.close()
     if stopped:
         break
@@ -1036,7 +1086,6 @@ def write_npz(tag, key):
 
 FINAL = {}
 if finished and EVAL:
-    optimizer.state.clear()          # saved already; frees GPU memory for the soup
     free_gpu()
     for which in sorted(FINAL_EVAL, key=lambda w: w != "last"):   # "last" first: its adapter is replaced by the soup
         tag = f"{RUN_NAME}-{which}-full{FINAL_SOFT}"
