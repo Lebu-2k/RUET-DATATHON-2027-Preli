@@ -135,6 +135,7 @@ def ensure_packages():
     from two versions). Every check runs in a fresh Python, so nothing half-imported is cached here."""
     ok = lambda: subprocess.run([sys.executable, "-c", _CHECK], capture_output=True).returncode == 0
     pip = lambda *a: subprocess.run([sys.executable, "-m", "pip", "install", "-q", *a], check=False)
+    pip("-U", "bitsandbytes")   # as runs #1/#2 did (it does not touch huggingface_hub)
     if ok():
         return
     pip("transformers>=5.17.0", "accelerate", "bitsandbytes", "peft>=0.17", "kagglehub")
@@ -402,23 +403,35 @@ def fix_for_t4(model):
         from accelerate.hooks import add_hook_to_module
     except ImportError:
         return
+    n_q, fixed, bad = 0, [], []
     for name, mod in list(model.named_modules()):
         if not isinstance(mod, bnb.nn.Linear4bit):
             continue
-        if getattr(mod.weight, "quant_state", None) is not None:
+        w = mod.weight
+        packed = w.dtype == torch.uint8 or (w.ndim == 2 and w.shape[1] == 1)   # really 4-bit: packed bytes
+        if packed and getattr(w, "quant_state", None) is not None:
             mod.compute_dtype = torch.float16
-            mod.weight.quant_state.dtype = torch.float16
-        elif mod.weight.ndim == 2 and mod.weight.is_floating_point():
-            lin = torch.nn.Linear(mod.weight.shape[1], mod.weight.shape[0], bias=mod.bias is not None,
-                                  device=mod.weight.device, dtype=torch.float16)
+            w.quant_state.dtype = torch.float16
+            n_q += 1
+        elif not packed and w.ndim == 2 and w.is_floating_point():
+            # a full-precision weight wrapped as 4-bit (e.g. the vision tower's input_proj): make it a plain layer
+            lin = torch.nn.Linear(w.shape[1], w.shape[0], bias=mod.bias is not None, device=w.device,
+                                  dtype=torch.float16)
             with torch.no_grad():
-                lin.weight.copy_(mod.weight.data.to(torch.float16))
+                lin.weight.copy_(w.data.to(torch.float16))
                 if mod.bias is not None:
                     lin.bias.copy_(mod.bias.data.to(torch.float16))
             if hasattr(mod, "_hf_hook"):
                 add_hook_to_module(lin, mod._hf_hook)
             parent, child = name.rsplit(".", 1) if "." in name else ("", name)
             setattr(model.get_submodule(parent) if parent else model, child, lin)
+            fixed.append(name)
+        else:
+            bad.append(f"{name} {tuple(w.shape)} {w.dtype}")
+    print(f"[T4 fix] {n_q} 4-bit layers ok, {len(fixed)} full-precision layers unwrapped "
+          f"{fixed[:3]}{' …' if len(fixed) > 3 else ''}")
+    if bad:
+        raise RuntimeError(f"4-bit layers without their quantisation data: {bad[:5]}")
     with torch.no_grad():
         for _, p in model.named_parameters():
             if p.dtype == torch.bfloat16:
