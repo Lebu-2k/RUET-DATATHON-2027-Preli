@@ -106,7 +106,8 @@ TIME_BUDGET_H = 11.6            # the whole session (Kaggle stops at 12 h)
 SESSION_MAX_QUESTIONS = None    # optional: stop this session after N training questions (e.g. to leave quota)
 SAVE_EVERY_MIN = 45
 SEED = 42
-MAX_MEMORY = {0: "10.5GiB", 1: "14GiB"}   # GPU 0 also holds the vision tower and the adapter's share
+MAX_MEMORY = {0: "9.5GiB", 1: "14GiB"}    # model weights per GPU. GPU 0 also holds the 2.8 GB embedding table and the
+                                          # vision tower, and peaked at 12.9 of 14.6 GB with 10.5 (out of memory)
 CPU_OFFLOAD_GIB = 24
 LIMIT_TRAIN = None              # e.g. 40 for a dry run
 
@@ -151,9 +152,14 @@ def ensure_packages():
 
 
 def print_versions():
-    from importlib.metadata import version
-    print("versions:", {p: version(p) for p in ("torch", "transformers", "bitsandbytes", "peft", "accelerate",
-                                                "huggingface_hub")})
+    from importlib.metadata import PackageNotFoundError, version
+
+    def v(p):
+        try:
+            return version(p)
+        except PackageNotFoundError:
+            return "-"
+    print("versions:", {p: v(p) for p in ("torch", "transformers", "bitsandbytes", "peft", "accelerate", "huggingface_hub")})
 
 
 RUN_START = time.time()
@@ -682,8 +688,8 @@ params = [p for p in model.parameters() if p.requires_grad]
 try:
     import bitsandbytes as bnb
     assert HAS_CUDA
-    optimizer = bnb.optim.AdamW8bit(params, lr=LR, weight_decay=0.0)
-    OPT_NAME = "AdamW8bit"
+    optimizer = bnb.optim.PagedAdamW8bit(params, lr=LR, weight_decay=0.0)   # paged: can spill to CPU, no crash
+    OPT_NAME = "PagedAdamW8bit"
 except (ImportError, AssertionError, AttributeError):
     optimizer = torch.optim.AdamW(params, lr=LR, weight_decay=0.0)
     OPT_NAME = "AdamW"
@@ -805,6 +811,28 @@ def score(ids, tag, soft, bs=2, stop_at=None):
 acc_of = lambda tag, ids: float(np.mean([np.argmax(STORE[(i, tag)]) == GOLD[i] for i in ids if (i, tag) in STORE]))
 
 # %% Training
+def opt_step():
+    """One optimiser step. The fp16 loss scaler skips the first few (overflow while it calibrates), so the optimiser's
+    state is created at the first real step: on an out-of-memory error there, free the cache and retry once."""
+    for g in optimizer.param_groups:
+        g["lr"] = lr_at(STATE["opt_steps"])
+    scaler.unscale_(optimizer)
+    torch.nn.utils.clip_grad_norm_(params, 1.0)
+    for attempt in (1, 2):
+        try:
+            scaler.step(optimizer)
+            break
+        except torch.cuda.OutOfMemoryError:
+            free_gpu()
+            if attempt == 2:
+                STATE["oom_steps"] = STATE.get("oom_steps", 0) + 1
+                print(f"WARNING: optimiser step {STATE['opt_steps']} skipped (out of GPU memory)")
+    scaler.update()
+    optimizer.zero_grad(set_to_none=True)
+    STATE["opt_steps"] += 1
+
+
+mem = lambda: ", ".join(f"GPU{d} {torch.cuda.max_memory_allocated(d) / 2**30:.1f} GB" for d in range(N_GPU))
 LOG = pd.read_csv(OUTPUT / "train_log.csv").to_dict("records") if (OUTPUT / "train_log.csv").is_file() else []
 STOP_AT = DEADLINE - 20 * 60
 QUICK_SEC = 3.0 * len(EVAL_QUICK)
@@ -845,7 +873,7 @@ while STATE["epoch"] <= LAST_EPOCH and not stopped:
                     loss = -(q * logp).sum() * PSEUDO_WEIGHT
                     hit = int(lg[0].argmax().item() == int(np.argmax(target)))
                 easy = (kind == "extra" and EXTRA_EASY_SKIP and ttype == "hard"
-                        and float(logp[target].exp()) >= EXTRA_EASY_SKIP)
+                        and float(logp[target].detach().exp()) >= EXTRA_EASY_SKIP)
                 if easy:
                     STATE["easy_skipped"] = STATE.get("easy_skipped", 0) + 1   # no backward pass: ≈ ⅓ of the cost
                 elif torch.isfinite(loss):
@@ -867,14 +895,7 @@ while STATE["epoch"] <= LAST_EPOCH and not stopped:
         STATE["seen"] += 1
         bar.update(1)
         if STATE["seen"] % GRAD_ACCUM == 0:
-            for g in optimizer.param_groups:
-                g["lr"] = lr_at(STATE["opt_steps"])
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(params, 1.0)
-            scaler.step(optimizer)
-            scaler.update()
-            optimizer.zero_grad(set_to_none=True)
-            STATE["opt_steps"] += 1
+            opt_step()
             n_timed += GRAD_ACCUM
             if n_timed == 2 * GRAD_ACCUM or STATE["opt_steps"] % 25 == 0:
                 sec = (time.time() - t_start) / n_timed
@@ -884,13 +905,14 @@ while STATE["epoch"] <= LAST_EPOCH and not stopped:
                     print(f"\n{sec:.1f} s per training question → the rest of the run ≈ {left_q * sec / 3600:.1f} h "
                           f"of training ≈ {math.ceil(left_q / per_sess)} session(s) of {TIME_BUDGET_H} h "
                           f"(≈ {per_sess:.0f} questions per session). Memory: "
-                          + ", ".join(f"GPU{d} {torch.cuda.max_memory_allocated(d) / 2**30:.1f} GB" for d in range(N_GPU)))
+                          + mem())
             if STATE["opt_steps"] % 25 == 0:
                 LOG.append(dict(epoch=e, step=STATE["opt_steps"], seen=STATE["seen"], hours=round(hours(), 3),
                                 loss=run_loss / max(run_n, 1), train_acc=run_hit / max(run_n, 1),
                                 lr=optimizer.param_groups[0]["lr"], skipped=STATE["skipped"], oom=STATE["oom"]))
                 print(f"  epoch {e} step {LOG[-1]['step']}/{TOTAL_STEPS}: loss {LOG[-1]['loss']:.3f}, "
-                      f"train accuracy {LOG[-1]['train_acc']:.2f}, lr {LOG[-1]['lr']:.1e}")
+                      f"train accuracy {LOG[-1]['train_acc']:.2f}, lr {LOG[-1]['lr']:.1e}"
+                      + (f" | peak memory {mem()}" if STATE["opt_steps"] % 100 == 0 else ""))
                 pd.DataFrame(LOG).to_csv(OUTPUT / "train_log.csv", index=False)
                 run_loss = run_hit = run_n = 0.0
             if time.time() - last_save > SAVE_EVERY_MIN * 60:
@@ -901,12 +923,7 @@ while STATE["epoch"] <= LAST_EPOCH and not stopped:
         break
     # ---- end of epoch e
     if STATE["seen"] % GRAD_ACCUM:          # flush a partial accumulation at the very end
-        scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(params, 1.0)
-        scaler.step(optimizer)
-        scaler.update()
-        optimizer.zero_grad(set_to_none=True)
-        STATE["opt_steps"] += 1
+        opt_step()
         STATE["seen"] += GRAD_ACCUM - STATE["seen"] % GRAD_ACCUM
     save_epoch(e)
     STATE["wrong"][str(e)] = sorted(set(STATE["wrong_cur"]))
