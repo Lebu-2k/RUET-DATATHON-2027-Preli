@@ -36,6 +36,8 @@ QWEN_HELDOUT = ["qwen9b-dora-e3-rot5__train__bn__rev__*.npz", "qwen9b-dora-e3-no
 QWEN_ORDERS = 2                 # option orders Qwen would use in Stage 2 (its file must hold at least this many)
 STAGE2 = dict(n=10_000, budget_h=12.0, overhead_h=0.75, qwen_secs=0.51)   # Qwen s/question per option order, 2×T4
 LIMIT = None                    # e.g. 20 for a dry run
+FP16_GUARD = True               # clamp language-model activations to ±60,000 (as the ft5 fine-tune trains): a no-op
+                                # unless an activation would overflow fp16 (inf → NaN); then it keeps the answer finite
 
 # %% Environment
 import copy
@@ -180,6 +182,22 @@ if not DRY:
     base = AutoModelForImageTextToText.from_pretrained(MODEL_PATH, **kw)
     fix_for_t4(base)
     model = PeftModel.from_pretrained(base, ADAPTER_DIR).eval()
+    if FP16_GUARD and DTYPE == torch.float16:
+        import re as _re
+        _cl = lambda t: t.clamp(-6.0e4, 6.0e4) if torch.is_tensor(t) and t.dtype == torch.float16 else t
+        _oh = lambda m, i, o: (_cl(o[0]),) + tuple(o[1:]) if isinstance(o, tuple) else _cl(o)
+        _ih = lambda m, a: ((_cl(a[0]),) + tuple(a[1:])) if a and torch.is_tensor(a[0]) else None
+        _n_g = 0
+        for _n, _m in model.named_modules():
+            if _re.fullmatch(r".*language_model\.layers\.\d+", _n):
+                _m.register_forward_hook(_oh)
+                _n_g += 1
+            elif (_re.fullmatch(r".*language_model\.layers\.\d+\.(self_attn|mlp)\.\w+_proj", _n)
+                  or (".language_model.layers." in _n and "norm" in type(_m).__name__.lower())):
+                _m.register_forward_pre_hook(_ih)
+                _m.register_forward_hook(_oh)
+                _n_g += 1
+        print(f"fp16 guard on ({_n_g} modules)")
     DEVICE = base.get_input_embeddings().weight.device
     LETTER_IDS = [tok.encode(c, add_special_tokens=False) for c in LETTERS]
     assert all(len(t) == 1 for t in LETTER_IDS), LETTER_IDS

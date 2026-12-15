@@ -25,7 +25,13 @@
 # speed and the number of sessions the whole run needs (expect ≈ 5 sessions; decide after the first 20 minutes
 # whether to set `EXTRA_PER_EPOCH` to a number (e.g. 1500: the most relevant 1,500 of each epoch's part) or lower `EPOCHS`, and do not change the settings after that).
 #
-# **It stops itself instead of wasting GPU hours** if training breaks: 24 non-finite losses in a row, > 25% non-finite
+# **fp16 safety.** The T4 computes in fp16 (max 65,504). An *fp16 guard* clamps every projection, norm and layer
+# of the language model to ±60,000 (no effect on normal values), so an overflow cannot become NaN. If a loss is
+# still non-finite, a one-time diagnosis prints the first module that went non-finite (with and without the adapter);
+# 16 in a row roll the adapter back to its last good weights with half the learning rate (at most 3 times).
+# ft31_tiled_pipeline applies the same guard at inference.
+#
+# **It stops itself instead of wasting GPU hours** if training stays broken: > 25% non-finite
 # or training accuracy < 0.35 over 25 steps, or inf/NaN gradients in > 20% of the steps. Periodic saves happen only
 # right after a passed check, a NaN adapter is never saved, and an earlier broken output is ignored when continuing.
 #
@@ -114,6 +120,8 @@ MAX_MEMORY = {0: "9.5GiB", 1: "14GiB"}    # model weights per GPU. GPU 0 also ho
                                           # vision tower, and peaked at 12.9 of 14.6 GB with 10.5 (out of memory)
 CPU_OFFLOAD_GIB = 24
 LIMIT_TRAIN = None              # e.g. 40 for a dry run
+FP16_GUARD = True               # clamp activations of the language model to the fp16 range (±60,000): an overflow
+                                # becomes a large finite number instead of inf → NaN (as T5 does in fp16)
 HEALTH_MIN_ACC = 0.35           # stop the session if training accuracy over 25 steps falls below this (broken run;
                                 # the model starts at ≈ 0.8, guessing is 0.2). None = no check
 
@@ -724,6 +732,122 @@ if RESUME_DIR and (RESUME_DIR / "latest" / "optim.pt").is_file():
         print(f"WARNING: optimiser state not restored ({type(e).__name__}: {e}); continuing with fresh moments")
 print(f"optimiser {OPT_NAME}: {sum(m.numel() for m in MASTER) / 1e6:.0f} M trainable values")
 
+# %% fp16 guard and diagnosis
+# Gemma's activations are very large in places; the T4 computes in fp16 (max 65,504). An activation that crosses it
+# becomes inf, then NaN in the next normalisation, and the question's loss is lost. The guard clamps the inputs and
+# outputs of every projection, every norm and every layer of the language model to ±60,000 (a no-op for normal
+# values) and counts how often it had to act. The diagnosis (run once, on the first question that still fails) finds
+# the first module whose output is not finite and checks the same question with the adapter switched off.
+F16_MAX = 6.0e4
+GUARD = {"on": bool(FP16_GUARD and (DTYPE == torch.float16 or os.environ.get("FT5_TEST_GUARD"))), "n": {}}
+
+
+class _Clamp(torch.autograd.Function):
+    """clamp forward, gradient passed through unchanged: saves no tensor (no extra memory under checkpointing)"""
+    @staticmethod
+    def forward(ctx, x):
+        return x.clamp(-F16_MAX, F16_MAX)
+
+    @staticmethod
+    def backward(ctx, g):
+        return g
+
+
+def _clamp(t):
+    if torch.is_tensor(t) and t.dtype in (torch.float16, DTYPE) and GUARD["on"]:
+        c = _Clamp.apply(t)
+        k = c.device
+        GUARD["n"][k] = GUARD["n"].get(k, 0) + (c.abs() >= F16_MAX).sum()   # stays on the GPU (no sync)
+        return c
+    return t
+
+
+def _out_hook(mod, inp, out):
+    if isinstance(out, tuple):
+        return (_clamp(out[0]),) + tuple(out[1:])
+    return _clamp(out)
+
+
+def _in_hook(mod, args):
+    if args and torch.is_tensor(args[0]):
+        return (_clamp(args[0]),) + tuple(args[1:])
+    return None
+
+
+_LAYER = re.compile(r".*language_model\.layers\.\d+")
+_PROJ = re.compile(r".*language_model\.layers\.\d+\.(self_attn|mlp)\.\w+_proj")
+_n_hooks = 0
+for _n, _m in model.named_modules():
+    if _LAYER.fullmatch(_n):
+        _m.register_forward_hook(_out_hook)
+        _n_hooks += 1
+    elif _PROJ.fullmatch(_n) or (".language_model.layers." in _n and "norm" in type(_m).__name__.lower()):
+        _m.register_forward_pre_hook(_in_hook)
+        _m.register_forward_hook(_out_hook)
+        _n_hooks += 1
+print(f"fp16 guard: {'on' if GUARD['on'] else 'off'} ({_n_hooks} modules)")
+
+
+def guard_count():
+    n = sum(int(v) for v in GUARD["n"].values())
+    GUARD["n"] = {}
+    return n
+
+
+@torch.no_grad()
+def diagnose(row, view, perm, rng_seed):
+    """Where does the forward pass stop being finite? Printed once; costs a few seconds."""
+    was_on = GUARD["on"]
+    GUARD["on"] = False             # raw values; same mode as training (dropout included)
+    first, peak, hooks = [], {}, []
+
+    def watch(name):
+        def h(mod, inp, out):
+            t = out[0] if isinstance(out, tuple) else out
+            if not (torch.is_tensor(t) and t.is_floating_point()):
+                return
+            if _LAYER.fullmatch(name):
+                peak[name] = float(t.float().abs().nan_to_num(posinf=1e30).max())
+            if not first and not bool(torch.isfinite(t).all()):
+                x = inp[0] if inp and torch.is_tensor(inp[0]) and inp[0].is_floating_point() else None
+                first.append(f"{name} ({type(mod).__name__}, max |input| "
+                             + (f"{float(x.float().abs().nan_to_num(posinf=1e30).max()):.3g})" if x is not None else "?)"))
+        return h
+    for n, m in model.named_modules():
+        if n and not any(x in n for x in (".lora_", ".base_layer", "lora_dropout")):
+            hooks.append(m.register_forward_hook(watch(n)))
+    lines = []
+    try:
+        for label, off in (("with the adapter", False), ("adapter OFF", True)):
+            first.clear()
+            peak.clear()
+            try:
+                if off:
+                    with model.disable_adapter():
+                        L = letter_logits([row], view, TRAIN_SOFT, [perm], np.random.default_rng(rng_seed))
+                else:
+                    L = letter_logits([row], view, TRAIN_SOFT, [perm], np.random.default_rng(rng_seed))
+                top = sorted(peak.items(), key=lambda kv: -kv[1])[:3]
+                lines.append(f"  {label}: logits {'finite' if bool(torch.isfinite(L).all()) else 'NOT finite'}; "
+                             f"first non-finite output: {first[0] if first else 'none'}; largest layer outputs: "
+                             + ", ".join(f"layer {k.split('.')[-1]}: {v:.3g}" for k, v in top))
+            except torch.cuda.OutOfMemoryError:
+                free_gpu()
+                lines.append(f"  {label}: out of memory during the check")
+    finally:
+        for h in hooks:
+            h.remove()
+        GUARD["on"] = was_on
+    a = max(float(m.abs().max()) for m in MASTER)
+    lines.append(f"  largest adapter weight {a:.3g}; optimiser steps {STATE['opt_steps']}; "
+                 f"lr now {lr_at(STATE['opt_steps']):.2e}; loss scale {STATE['loss_scale']:g}")
+    if HAS_CUDA:
+        lines.append("  GPU memory: " + ", ".join(f"GPU{d} {torch.cuda.memory_allocated(d) / 2**30:.1f} GB in use, "
+                                                 f"{torch.cuda.memory_reserved(d) / 2**30:.1f} reserved"
+                                                 for d in range(N_GPU)))
+    return "\n".join(lines)
+
+
 # %% The plan: which questions, in which epoch, with which answer position and view
 POOLS = {"comp": FIT, "hard": FIT, "extra": EXTRA, "pseudo": PSEUDO}
 FIRST_EPOCH, LAST_EPOCH = STATE["start_epoch"] + 1, STATE["start_epoch"] + STATE["epochs"]
@@ -778,10 +902,11 @@ TOTAL_STEPS = STATE["total_steps"]
 
 
 def lr_at(step):   # linear warm-up, then cosine to MIN_LR_FRAC over the whole run (all sessions)
+    lr = LR * STATE.get("lr_mult", 1.0)     # halved by each roll-back
     if step < WARMUP_STEPS:
-        return LR * (step + 1) / WARMUP_STEPS
+        return lr * (step + 1) / WARMUP_STEPS
     t = min(1.0, (step - WARMUP_STEPS) / max(1, TOTAL_STEPS - WARMUP_STEPS))
-    return LR * (MIN_LR_FRAC + (1 - MIN_LR_FRAC) * 0.5 * (1 + math.cos(math.pi * t)))
+    return lr * (MIN_LR_FRAC + (1 - MIN_LR_FRAC) * 0.5 * (1 + math.cos(math.pi * t)))
 
 
 def save_state():
@@ -812,6 +937,7 @@ def save_epoch(e):
 @torch.inference_mode()
 def score(ids, tag, soft, bs=2, stop_at=None):
     todo = [i for i in ids if (i, tag) not in STORE]
+    guard_count()
     t0 = time.time()
     for k in tqdm(range(0, len(todo), bs), desc=tag, leave=False):
         if stop_at and time.time() > stop_at:
@@ -826,13 +952,30 @@ def score(ids, tag, soft, bs=2, stop_at=None):
         for r, l in zip(rows, L):
             put(r["id"], tag, l)
     if todo:
-        print(f"  {tag}: {len(todo)} questions in {(time.time() - t0) / 60:.1f} min")
+        nc = guard_count()
+        print(f"  {tag}: {len(todo)} questions in {(time.time() - t0) / 60:.1f} min"
+              + (f" (fp16 guard clamped {nc} values: use the same guard at inference)" if nc else ""))
     return True
 
 
 acc_of = lambda tag, ids: float(np.mean([np.argmax(STORE[(i, tag)]) == GOLD[i] for i in ids if (i, tag) in STORE]))
 
 # %% Training
+SNAP = [m.detach().clone() for m in MASTER]   # last weights known to give finite losses (CPU)
+GROUP_OK = [True]
+
+
+def roll_back():
+    with torch.no_grad():
+        for s_, m, p in zip(SNAP, MASTER, params):
+            m.copy_(s_)
+            p.copy_(s_)
+            p.grad = None
+    optimizer.state.clear()
+    STATE["lr_mult"] = STATE.get("lr_mult", 1.0) * 0.5
+    STATE["rollbacks"] = STATE.get("rollbacks", 0) + 1
+
+
 def all_finite(ts):
     return all(bool(torch.isfinite(t).all()) for t in ts)
 
@@ -866,6 +1009,10 @@ def opt_step():
     STATE["scale_good"] += 1
     if STATE["scale_good"] % 500 == 0:
         STATE["loss_scale"] = min(2.0 ** 16, STATE["loss_scale"] * 2)
+    if GROUP_OK[0]:      # these weights just gave finite losses: the point to roll back to if the next ones do not
+        for s_, m in zip(SNAP, MASTER):
+            s_.copy_(m)
+        GROUP_OK[0] = False
     for g in optimizer.param_groups:
         g["lr"] = lr_at(STATE["opt_steps"] - 1)
     torch.nn.utils.clip_grad_norm_(MASTER, 1.0)
@@ -889,7 +1036,8 @@ for _p in params:
     _p.grad = None
 stopped = False
 SEEN0 = STATE["seen"]
-bad_streak = 0
+bad_streak = oom_streak = 0
+DIAG_DONE = False
 win_seen0, win_skip0 = STATE["seen"], STATE["skipped"]
 assert all(bool(torch.isfinite(p).all()) for p in params), "the adapter loaded with non-finite weights"
 while STATE["epoch"] <= LAST_EPOCH and not stopped:
@@ -941,16 +1089,32 @@ while STATE["epoch"] <= LAST_EPOCH and not stopped:
             run_n += 1
             if kind == "comp" and not hit:
                 STATE["wrong_cur"].append(idx)
-        else:
+            GROUP_OK[0] = True
+            bad_streak = oom_streak = 0
+        elif loss is None:      # out of memory on every view
             STATE["skipped"] += 1
+            oom_streak += 1
+            if oom_streak >= 3 * GRAD_ACCUM:
+                raise RuntimeError(f"{oom_streak} questions in a row ran out of GPU memory.\n"
+                                   + diagnose(row, "full", perm, [STATE['seed'], e, j]))
+        else:                   # non-finite loss
+            STATE["skipped"] += 1
+            STATE["nonfinite"] = STATE.get("nonfinite", 0) + 1
             bad_streak += 1
-            if bad_streak >= 3 * GRAD_ACCUM:
-                fin = all(bool(torch.isfinite(p).all()) for p in params)
-                raise RuntimeError(f"{bad_streak} questions in a row gave a non-finite loss; adapter weights are "
-                                   f"{'finite: the forward pass overflows in fp16' if fin else 'NOT finite'}. "
-                                   "Nothing was saved from this state.")
-        if loss is not None and math.isfinite(loss):
-            bad_streak = 0
+            if not DIAG_DONE:
+                DIAG_DONE = True
+                print(f"\nNon-finite loss at epoch {e}, question {j} ({kind}, {view} view). Diagnosis:\n"
+                      + diagnose(row, view, perm, [STATE['seed'], e, j]), flush=True)
+            if bad_streak >= 2 * GRAD_ACCUM:
+                if STATE.get("rollbacks", 0) >= 3:
+                    raise RuntimeError(f"{bad_streak} non-finite losses in a row even after 3 roll-backs: the cause "
+                                       "is not the adapter's last steps. Diagnosis:\n"
+                                       + diagnose(row, view, perm, [STATE['seed'], e, j]))
+                roll_back()
+                bad_streak = 0
+                print(f"\nWARNING: {2 * GRAD_ACCUM} non-finite losses in a row: adapter rolled back to its last good "
+                      f"weights, optimiser moments reset, learning rate halved (×{STATE['lr_mult']:g}); "
+                      f"roll-back {STATE['rollbacks']} of at most 3", flush=True)
         STATE["pos"] = j + 1
         STATE["seen"] += 1
         bar.update(1)
@@ -972,11 +1136,13 @@ while STATE["epoch"] <= LAST_EPOCH and not stopped:
                 LOG.append(dict(epoch=e, step=STATE["opt_steps"], seen=STATE["seen"], hours=round(hours(), 3),
                                 loss=run_loss / max(run_n, 1), train_acc=run_hit / max(run_n, 1),
                                 lr=lr_at(STATE["opt_steps"]), skipped=STATE["skipped"], oom=STATE["oom"],
-                                overflow_steps=STATE.get("overflow_steps", 0), loss_scale=STATE["loss_scale"]))
+                                overflow_steps=STATE.get("overflow_steps", 0), loss_scale=STATE["loss_scale"],
+                                clamped=guard_count()))
                 print(f"  epoch {e} step {LOG[-1]['step']}/{TOTAL_STEPS}: loss {LOG[-1]['loss']:.3f}, "
                       f"train accuracy {LOG[-1]['train_acc']:.2f} on {int(run_n)}, lr {LOG[-1]['lr']:.1e}"
                       + (f", {win_skip} non-finite" if win_skip else "")
                       + f", overflow-skipped steps {STATE.get('overflow_steps', 0)}"
+                      + (f", fp16 guard clamped {LOG[-1]['clamped']} values" if LOG[-1]['clamped'] else "")
                       + (f" | peak memory {mem()}" if STATE["opt_steps"] % 100 == 0 else ""))
                 pd.DataFrame(LOG).to_csv(OUTPUT / "train_log.csv", index=False)
                 # health check: stop at once (instead of burning GPU hours) if training has visibly broken. The model
