@@ -1,0 +1,938 @@
+# %% [markdown]
+# # Gemma 4 31B, fine-tune v3 (`ft5`): 5 epochs, all layers, shuffled options, zoom views, model soup
+#
+# The successor of run #1 (`gemma31b_dora_train`, 1 epoch, attention only, held-out 0.8372) and the teammate's run #2
+# (`31b_ft2_patu`, + curated extra questions, 0.8423). Same frozen 4-bit 31B, same prompt, same letter-logit loss,
+# same 596 held-out questions (fold 0), so every number is comparable. What is new, and why:
+#
+# | Change | Why it should help |
+# |---|---|
+# | **5 epochs** (resumable over several 12 h sessions and accounts) | 2,380 questions are too few to absorb in one pass |
+# | **LoRA on every linear layer** (attention + MLP), rank 32 | facts are stored mostly in the MLP layers, which runs #1/#2 did not train |
+# | **Answer position rotated each epoch** (Latin square) | across 5 epochs a question's answer sits once under each of A–E (the other 4 options in random order), so the model cannot memorise "this one is C" and the letters stay balanced in every epoch |
+# | **Zoom views as extra examples**: 12% *full + one random close-up*, 8% *full + 4 corner zooms* (the exact tiled prompt the inference pipeline uses) | teaches reading small text and details; the tiled pass at inference becomes a view the model was trained on |
+# | **Hard-question replay**: questions answered wrong in an epoch come back once more next epoch (≤ 300, different order and view) | more practice where it is needed, capped so noisy questions cannot dominate |
+# | **Curated extra questions** (from run #2: +0.5 points) | a fresh sample of 600 each epoch, so 3,000 different ones over the run |
+# | **Model soup of the last 3 epochs, exact** | the three adapters are joined side by side (rank 3 × 32), which is *exactly* the average of their weight changes (averaging the two LoRA matrices separately is not); usually steadier than any one epoch, and costs no inference time |
+# | **8-bit AdamW, label smoothing 0.05** | the optimiser for 4× more adapter weights fits on a T4; slightly softer probabilities stack better |
+# | **Optional teacher** (`TEACHER = True`): our ensemble's answers on the test questions as soft targets | see "Continuing after epoch 5" below |
+#
+# ## Sessions
+# Kaggle stops a session at 12 h; the notebook saves everything every 45 min and at the end of every epoch. **To
+# continue:** start a new version (any team member's account) with this notebook's last output attached (*Add input →
+# Notebook output*), or list it in `CKPT_NOTEBOOKS` (downloaded with kagglehub). It continues exactly where it
+# stopped: same question order, optimiser state and learning-rate schedule. The step-2 printout gives the measured
+# speed and the number of sessions the whole run needs (expect ≈ 5 sessions; decide after the first 20 minutes
+# whether to lower `EXTRA_PER_EPOCH` or `EPOCHS`, and do not change the settings after that).
+#
+# ## Continuing after epoch 5 (and testing the ensemble as a teacher)
+# Yes: a finished run can be continued from any saved epoch. Set `INIT_FROM = "ft5:e5"`, a new `RUN_NAME`, and
+# `EPOCHS = 1`, and a small learning rate (`LR = 2e-5`, `WARMUP_STEPS = 10`: the 5-epoch run ended at 1e-5). Training
+# starts from the epoch-5 adapter with a fresh optimiser; epochs are numbered 6, 7, …, the answer rotation and the
+# hard-question replay continue, and the soup then averages epochs 4, 5 and 6. **The fair teacher test** is two such runs from the same epoch 5, run side
+# by side on two accounts:
+# * `RUN_NAME = "ft5-e6-plain"`, `TEACHER = False`
+# * `RUN_NAME = "ft5-e6-teach"`, `TEACHER = True`
+#
+# Same seed, same questions, same compute; the only difference is the teacher. Then attach both outputs to either one
+# (or to the teacher run's next version): the end of the notebook prints both held-out scores and the McNemar test.
+#
+# **Why the teacher is used on the TEST questions:** our models were trained on folds 1–4, so their answers on those
+# questions are memorised, not knowledge. Their answers on the 3,947 test questions are honest: 85% correct on held-out,
+# and a new source of images and facts. Each test question becomes a soft-labelled example ("70% B, 20% D, …").
+# The teacher is checked on the held-out questions before it is used: every member's temperature is fitted there, and the notebook prints
+# the teacher's held-out accuracy. Use members trained WITHOUT fold 0 (all the team's held-out runs), otherwise the
+# held-out comparison is optimistic. Check the final-round rules on using the unlabelled test questions before
+# submitting a model trained this way.
+#
+# **Run:** GPU T4 ×2, Internet ON, secret `HF_TOKEN` optional. Nothing needs attaching (data downloaded with kagglehub
+# like run #2); attach the previous session's output to continue.
+#
+# **Output:** `adapter/` (the soup; the tiled inference notebook `ft31_tiled_pipeline` picks it up as it is),
+# `epochs/e1…e5/` (each epoch's adapter, fp16), `latest/` (for continuing), `train_log.csv`, `eval_scores.jsonl`,
+# held-out files `gemma4-31b-<run>-<soup|last>-full560__train__bnsys__id__s0of1.npz` (team format), `finetune_report.json`.
+
+# %% Settings
+RUN_NAME = "ft5"                # identity of this run: only an earlier session with the same name is continued
+MODE = "holdout"                # "holdout": train on folds 1–4, score the 596 held-out questions (fold 0)
+                                # "full": train on all 2,976 (the final model; no held-out score)
+EPOCHS = 5                      # epochs trained by THIS run
+INIT_FROM = None                # continue a finished run: "ft5:e5" (that run's epoch 5) or "ft5" (its last epoch)
+LORA_R, LORA_ALPHA, LORA_DROPOUT = 32, 64, 0.05
+TARGETS = "all"                 # "all": attention + MLP | "attn": attention only (runs #1/#2)
+LR = 1e-4                       # peak; cosine down to MIN_LR_FRAC × LR over the whole run (all sessions)
+MIN_LR_FRAC = 0.1
+WARMUP_STEPS = 30
+GRAD_ACCUM = 8                  # questions per optimiser step (one question per forward pass)
+LABEL_SMOOTH = 0.05
+TRAIN_SOFT = 280                # image tokens per image while training (inference uses 560 / tiles 280)
+VIEW_MIX = {"full": 0.80, "crop": 0.12, "tiles": 0.08}
+CROP_AREA = (0.12, 0.45)        # a close-up covers 12–45% of the image
+TILE_OVERLAP = 0.10             # as in ft31_tiled_pipeline
+HARD_REPLAY_MAX = 300           # questions wrong in an epoch, repeated once in the next one (0 = off)
+EXTRA_JSONL = ["curated_external_vqa.jsonl", "extra_clean.jsonl"]   # leak-checked curated set (run #2)
+EXTRA_PER_EPOCH = 600           # a fresh random sample each epoch (0 = competition questions only)
+SOUP_LAST = 3                   # average the last N epochs (1 = no soup)
+EPOCH_EVAL_N = 200              # quick held-out check after every epoch (fixed 200 of the 596, 280 tokens, ~8 min)
+FINAL_EVAL = ["last", "soup"]   # scored on all 596 held-out questions at FINAL_SOFT once training is finished
+FINAL_SOFT = 560
+# ---- teacher: our ensemble's soft answers on the test questions (pseudo-labels)
+TEACHER = False
+TEACHER_MEMBERS = {             # name: (held-out file, test file); searched anywhere in the inputs; missing ones skipped
+    "31b_ft_tiled":     ("gemma4-31b-ft-tiled__train__*.npz", "gemma4-31b-ft-tiled__test__*.npz"),
+    "31b_ft":           ("gemma4-31b-ft-full560__train__*.npz", "gemma4-31b-ft-full560__test__*.npz"),
+    "31b_ft2":          ("gemma4-31b-ft2-full560__train__*.npz", "gemma4-31b-ft2-full560__test__*.npz"),
+    "qwen_ft_e3_rot5":  ("qwen3.5-9b-ft-e3-rot5__train__*.npz", "qwen3.5-9b-ft-e3-rot5__test__*.npz"),
+    "qwen_ftx_e3_rot5": ("qwen3.5-9b-ftx-e3-rot5__train__*.npz", "qwen3.5-9b-ftx-e3-rot5__test__*.npz"),
+    "qwen_dora_rot5":   ("qwen9b-dora-e3-rot5__train__*.npz", "qwen9b-dora-e3-rot5__test__*.npz"),
+}
+TEACHER_CSV = "teacher_test_probs*.csv"   # alternative: a CSV with id,A,B,C,D,E (e.g. the stacker's probabilities)
+PSEUDO_PER_EPOCH = 1500         # test questions per epoch with the teacher's soft answer as target
+PSEUDO_MIN_CONF = 0.50          # only questions where the teacher's top answer has at least this probability
+PSEUDO_WEIGHT = 1.0
+# ---- where things come from (run #2's approach: works from any team member's account)
+COMP_DATASET = "siumghumayase/ruet-cse-fest-2k27-datathon"
+EXTRA_DATASET = "lami2k/onneshon-curated-extra"
+CKPT_NOTEBOOKS = []             # e.g. ["lami2k/gemma31b-ft5-train"]: earlier sessions' outputs, downloaded
+MODEL_SOURCE = "hf"             # "hf" (Internet on) | "kaggle" (attached model) | "local" (MODEL_DIR)
+HF_MODEL_ID = "unsloth/gemma-4-31B-it-unsloth-bnb-4bit"
+HF_CACHE_DIR = "/tmp/hf"
+MODEL_DIR = None
+TIME_BUDGET_H = 11.6            # the whole session (Kaggle stops at 12 h)
+SESSION_MAX_QUESTIONS = None    # optional: stop this session after N training questions (e.g. to leave quota)
+SAVE_EVERY_MIN = 45
+SEED = 42
+MAX_MEMORY = {0: "10.5GiB", 1: "14GiB"}   # GPU 0 also holds the vision tower and the adapter's share
+CPU_OFFLOAD_GIB = 24
+LIMIT_TRAIN = None              # e.g. 40 for a dry run
+
+import json as _json, os as _os  # noqa: E401  (tests override settings with FT5_SETTINGS='{"EPOCHS": 2, ...}')
+globals().update(_json.loads(_os.environ.get("FT5_SETTINGS", "{}")))
+
+# %% Environment
+import gc
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+RUN_START = time.time()
+DEADLINE = RUN_START + TIME_BUDGET_H * 3600
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+if MODEL_SOURCE == "hf":
+    os.environ["HF_HOME"] = HF_CACHE_DIR
+    for k in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
+        os.environ.pop(k, None)
+    subprocess.run([sys.executable, "-m", "pip", "install", "-qU", "transformers>=5.17.0", "accelerate",
+                    "bitsandbytes", "peft>=0.17", "kagglehub"], check=False)
+elif MODEL_SOURCE == "kaggle":
+    os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1")
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+from peft import LoraConfig, PeftModel, get_peft_model
+from PIL import Image, ImageOps
+from tqdm.auto import tqdm
+from transformers import AutoModelForImageTextToText, AutoProcessor
+
+INPUT = Path(os.environ.get("KAGGLE_INPUT_DIR", "/kaggle/input"))
+OUTPUT = Path(os.environ.get("KAGGLE_OUTPUT_DIR", "/kaggle/working"))
+OUTPUT.mkdir(parents=True, exist_ok=True)
+HAS_CUDA = torch.cuda.is_available()
+N_GPU = torch.cuda.device_count() if HAS_CUDA else 0
+DTYPE = torch.float16 if HAS_CUDA else torch.float32
+if HAS_CUDA:
+    torch.backends.cuda.enable_flash_sdp(False)
+torch.manual_seed(SEED)
+LETTERS = ["A", "B", "C", "D", "E"]
+hours = lambda: (time.time() - RUN_START) / 3600
+
+
+def free_gpu():
+    gc.collect()
+    if HAS_CUDA:
+        torch.cuda.empty_cache()
+
+
+def _kagglehub(kind, handle, marker=None):
+    """Attached copy if `marker` is already under the input folder, else download with kagglehub (None on failure)."""
+    if not handle or (marker and next(INPUT.rglob(marker), None) is not None):
+        return None
+    try:
+        import kagglehub
+        print(f"downloading {kind} {handle} ...", flush=True)
+        fn = kagglehub.dataset_download if kind == "dataset" else kagglehub.notebook_output_download
+        return Path(fn(handle))
+    except Exception as e:  # noqa: BLE001
+        print(f"  could not download {handle}: {type(e).__name__}: {e}")
+        return None
+
+
+ROOTS = [INPUT] + [p for p in [_kagglehub("dataset", COMP_DATASET, "train.jsonl"),
+                               _kagglehub("dataset", EXTRA_DATASET, EXTRA_JSONL[0]) if EXTRA_PER_EPOCH else None]
+                   + [_kagglehub("notebook", h) for h in CKPT_NOTEBOOKS] if p]
+rg = lambda pattern: sorted({p for r in ROOTS if r.exists() for p in r.rglob(pattern) if ".ipynb_checkpoints" not in str(p)})
+print(f"GPUs: {N_GPU} | run {RUN_NAME} | {MODE} | LoRA r{LORA_R} on {TARGETS} | budget {TIME_BUDGET_H} h")
+
+# %% Data and the held-out split (identical in every notebook of this pipeline)
+def load_jsonl(path):
+    with open(path, encoding="utf-8") as handle:
+        return [json.loads(line) for line in handle if line.strip()]
+
+
+roots = sorted({p.parent for p in rg("train.jsonl") if (p.parent / "test.jsonl").is_file()
+                and "question_bn" in open(p, encoding="utf-8").readline()})
+if not roots:
+    raise RuntimeError("competition data not found: attach it or set COMP_DATASET")
+DATA = roots[0]
+train_data = load_jsonl(DATA / "train.jsonl")
+test_data = load_jsonl(DATA / "test.jsonl")
+ROW = {r["id"]: r for r in train_data + test_data}
+
+
+def fold0_split(rows):
+    """StratifiedKFold(5, shuffle=True, random_state=42) on the answer letter, file order, fold 0 (596 questions)."""
+    from sklearn.model_selection import StratifiedKFold
+    y = np.array([LETTERS.index(r["answer"]) for r in rows])
+    _, va = next(iter(StratifiedKFold(5, shuffle=True, random_state=42).split(np.zeros(len(y)), y)))
+    return [rows[i]["id"] for i in sorted(va)]
+
+
+EVAL = fold0_split(train_data) if MODE == "holdout" else []
+FIT = [r for r in train_data if r["id"] not in set(EVAL)][:LIMIT_TRAIN]
+GOLD = {r["id"]: LETTERS.index(r["answer"]) for r in train_data}
+EVAL_QUICK = [EVAL[i] for i in sorted(np.random.default_rng(0).choice(len(EVAL), min(EPOCH_EVAL_N, len(EVAL)),
+                                                                     replace=False))] if EVAL else []
+print(f"train on {len(FIT)} competition questions, held out {len(EVAL)}")
+
+EXTRA = []
+_xf = [p for name in (EXTRA_JSONL or []) for p in rg(name)] if EXTRA_PER_EPOCH else []
+if _xf:
+    xf = _xf[0]
+    raw = load_jsonl(xf)
+    first = next((r.get("image_file") or r.get("image") for r in raw if (r.get("image_file") or r.get("image"))), "")
+    img_dir = xf.parent if (xf.parent / first).is_file() else (xf.parent / "images" if (xf.parent / "images" / Path(first).name).is_file() else None)
+    if img_dir is None:
+        hits = rg(Path(first).name)
+        img_dir = hits[0].parents[len(Path(first).parts) - 1] if hits else None
+    for n, r in enumerate(raw):
+        opts, ans, img = r.get("options_bn") or r.get("options"), str(r.get("answer", "")).strip().upper(), \
+            r.get("image_file") or r.get("image")
+        if img_dir is None or not img or not isinstance(opts, list) or len(opts) != 5 or ans not in LETTERS:
+            continue
+        if (img_dir / img).is_file():
+            EXTRA.append({"id": f"ext_{n}", "image": str(img_dir / img), "question_bn": r.get("question_bn") or
+                          r.get("question", ""), "options_bn": opts, "answer": ans})
+    print(f"extra questions: {len(EXTRA)} usable from {xf}; {EXTRA_PER_EPOCH} per epoch")
+else:
+    print("no extra questions")
+
+LETTER_PREFIX = re.compile(r"^[A-Ea-e][\)\.\:\-]\s*")
+clean_options = lambda row: [LETTER_PREFIX.sub("", str(o).strip()) for o in row["options_bn"]]
+
+
+def load_image(row, max_side=2048):
+    with Image.open(DATA / row["image"]) as im:
+        im.seek(0)
+        im = ImageOps.exif_transpose(im)
+        if im.mode in ("P", "LA", "RGBA", "PA"):
+            rgba = im.convert("RGBA")
+            out = Image.new("RGB", rgba.size, (255, 255, 255))
+            out.paste(rgba, mask=rgba.split()[3])
+        else:
+            out = im.convert("RGB")
+    if max(out.size) > max_side:
+        out.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    return out
+
+
+# %% Teacher (only with TEACHER = True): our members' test answers, each calibrated on the held-out questions
+def _probs(path):
+    if str(path).endswith(".csv"):
+        d = pd.read_csv(path)
+        P = d[LETTERS].to_numpy(float)
+        return list(map(str, d["id"])), P / P.sum(1, keepdims=True)
+    z = np.load(path, allow_pickle=False)
+    P = z["probs"].astype(np.float64)
+    P = P.mean(1) if P.ndim == 3 else P          # (N, views, 5) → mean over option orders
+    return list(map(str, z["ids"])), P / P.sum(1, keepdims=True)
+
+
+def _fit_T(P, y):
+    grid = np.exp(np.linspace(np.log(0.3), np.log(5), 50))
+    nll = lambda T: -np.log((lambda Q: Q / Q.sum(1, keepdims=True))((P + 1e-12) ** (1 / T))[np.arange(len(y)), y]).mean()
+    return float(min(grid, key=nll))
+
+
+TEACH = {}
+if TEACHER:
+    held_lp, test_lp = [], []
+    for name, (ph, pt) in TEACHER_MEMBERS.items():
+        ft = [p for pat in pt.split("|") for p in rg(pat)]
+        if not ft:
+            continue
+        tid, tP = _probs(ft[0])
+        fh = [p for pat in ph.split("|") for p in rg(pat)]
+        T, hrow = 1.0, None
+        if fh:
+            hid, hP = _probs(fh[0])
+            keep = [k for k, i in enumerate(hid) if i in GOLD]
+            if keep:
+                T = _fit_T(hP[keep], np.array([GOLD[hid[k]] for k in keep]))
+                hrow = dict(zip([hid[k] for k in keep], np.log(hP[keep] + 1e-12) / T))
+                acc = np.mean([hP[k].argmax() == GOLD[hid[k]] for k in keep])
+                print(f"[teacher] {name}: held-out {acc:.4f} on {len(keep)}, temperature {T:.2f} | test {ft[0].name}")
+        else:
+            print(f"[teacher] {name}: no held-out file → temperature 1, not checked | test {ft[0].name}")
+        test_lp.append(dict(zip(tid, np.log(tP + 1e-12) / T)))
+        held_lp.append(hrow)
+    for f in rg(TEACHER_CSV):
+        tid, tP = _probs(f)
+        test_lp.append(dict(zip(tid, np.log(tP + 1e-12))))
+        held_lp.append(None)
+        print(f"[teacher] {f.name}: {len(tid)} test questions (as given)")
+
+    def _combine(dicts, ids):
+        out = {}
+        for i in ids:
+            v = [d[i] for d in dicts if d is not None and i in d]
+            if v:
+                s = np.mean(v, 0)
+                out[i] = np.exp(s - s.max()) / np.exp(s - s.max()).sum()
+        return out
+    hk = [d for d in held_lp if d]
+    if hk:
+        H = _combine(hk, EVAL or list(GOLD))
+        print(f"[teacher] ensemble of {len(hk)} calibrated members: held-out {np.mean([H[i].argmax() == GOLD[i] for i in H]):.4f} "
+              f"on {len(H)} (what the soft targets are worth)")
+    TEACH = _combine(test_lp, [r["id"] for r in test_data])
+    if not TEACH:
+        raise RuntimeError("TEACHER = True but no member test files found: attach them or set TEACHER_CSV")
+PSEUDO = [ROW[i] for i, p in TEACH.items() if p.max() >= PSEUDO_MIN_CONF]
+if TEACHER:
+    print(f"[teacher] {len(TEACH)} test questions with a teacher answer, {len(PSEUDO)} with top probability ≥ "
+          f"{PSEUDO_MIN_CONF}; {min(PSEUDO_PER_EPOCH, len(PSEUDO))} used per epoch")
+
+# %% Model (+ run #1's T4 fixes)
+def find_model():
+    if MODEL_SOURCE == "local" or (MODEL_DIR and MODEL_SOURCE != "hf"):
+        return Path(MODEL_DIR)
+    if MODEL_SOURCE == "hf":
+        from huggingface_hub import snapshot_download
+        token = os.environ.get("HF_TOKEN")
+        try:
+            from kaggle_secrets import UserSecretsClient
+            token = UserSecretsClient().get_secret("HF_TOKEN")
+        except Exception:  # noqa: BLE001
+            pass
+        return Path(snapshot_download(HF_MODEL_ID, token=token, cache_dir=str(Path(HF_CACHE_DIR) / "hub"),
+                                      allow_patterns=["*.json", "*.safetensors", "*.jinja", "*.model", "*.txt"]))
+    cands = sorted(c.parent for c in INPUT.rglob("config.json") if '"gemma4"' in c.read_text(errors="ignore").replace(" ", ""))
+    if not cands:
+        raise RuntimeError("No Gemma 4 model attached; set MODEL_SOURCE='hf' or attach it.")
+    cands.sort(key=lambda p: "31b" not in str(p).lower())
+    return cands[0]
+
+
+def fix_for_t4(model):
+    """Run #1's repairs: wrongly-wrapped Linear4bit → nn.Linear, fp16 compute, bf16 → fp16 via CPU staging."""
+    if not HAS_CUDA:
+        return
+    try:
+        import bitsandbytes as bnb
+        from accelerate.hooks import add_hook_to_module
+    except ImportError:
+        return
+    for name, mod in list(model.named_modules()):
+        if not isinstance(mod, bnb.nn.Linear4bit):
+            continue
+        if getattr(mod.weight, "quant_state", None) is not None:
+            mod.compute_dtype = torch.float16
+            mod.weight.quant_state.dtype = torch.float16
+        elif mod.weight.ndim == 2 and mod.weight.is_floating_point():
+            lin = torch.nn.Linear(mod.weight.shape[1], mod.weight.shape[0], bias=mod.bias is not None,
+                                  device=mod.weight.device, dtype=torch.float16)
+            with torch.no_grad():
+                lin.weight.copy_(mod.weight.data.to(torch.float16))
+                if mod.bias is not None:
+                    lin.bias.copy_(mod.bias.data.to(torch.float16))
+            if hasattr(mod, "_hf_hook"):
+                add_hook_to_module(lin, mod._hf_hook)
+            parent, child = name.rsplit(".", 1) if "." in name else ("", name)
+            setattr(model.get_submodule(parent) if parent else model, child, lin)
+    with torch.no_grad():
+        for _, p in model.named_parameters():
+            if p.dtype == torch.bfloat16:
+                dev = p.device
+                if p.numel() > 20_000_000:
+                    tmp = p.data.to("cpu", dtype=torch.float16)
+                    p.data = torch.empty(0, device=dev, dtype=torch.float16)
+                    free_gpu()
+                    p.data = tmp.to(dev)
+                else:
+                    p.data = p.data.to(torch.float16)
+        for mod in model.modules():
+            for k, buf in list(mod._buffers.items()):
+                if buf is not None and buf.dtype == torch.bfloat16:
+                    mod._buffers[k] = buf.to(torch.float16)
+    free_gpu()
+
+
+MODEL_PATH = find_model()
+processor = AutoProcessor.from_pretrained(MODEL_PATH, local_files_only=True)
+processor.tokenizer.padding_side = "left"
+tok = processor.tokenizer
+kw = dict(dtype=DTYPE, attn_implementation="sdpa", local_files_only=True)
+if HAS_CUDA:
+    kw.update(device_map="auto", max_memory={**{k: v for k, v in MAX_MEMORY.items() if k < N_GPU},
+                                             "cpu": f"{CPU_OFFLOAD_GIB}GiB"})
+model = AutoModelForImageTextToText.from_pretrained(MODEL_PATH, **kw)
+fix_for_t4(model)
+if HAS_CUDA and any(str(d) in ("cpu", "disk") for d in getattr(model, "hf_device_map", {}).values()):
+    print("WARNING: part of the model is on the CPU — training will be very slow. Check that 2×T4 is selected.")
+DEVICE = model.get_input_embeddings().weight.device
+LETTER_IDS = [tok.encode(c, add_special_tokens=False) for c in LETTERS]
+assert all(len(t) == 1 for t in LETTER_IDS) and len({t[0] for t in LETTER_IDS}) == 5, LETTER_IDS
+LETTER_IDS = [t[0] for t in LETTER_IDS]
+print(f"Model ready at {hours():.2f} h")
+
+# %% Prompts: the inference pipeline's own (first look and tiled pass), plus the close-up view
+SYSTEM = ("আপনি বাংলাদেশের সংস্কৃতি, সংবাদচিত্র, দৈনন্দিন জীবন, ইতিহাস এবং ছবি বিশ্লেষণে দক্ষ একজন সহায়ক। "
+          "ছবিটি মনোযোগ দিয়ে দেখুন, ছবিতে কোনো বাংলা বা ইংরেজি লেখা বা সাইনবোর্ড থাকলে তা পড়ুন এবং "
+          "পাঁচটি বিকল্পের (A, B, C, D, E) মধ্য থেকে শুধুমাত্র সঠিক উত্তরটির ইংরেজি অক্ষরটি (A, B, C, D বা E) নির্বাচন করুন।")
+TAIL = "\n\nশুধুমাত্র সঠিক বিকল্পের ইংরেজি অক্ষরটি (A, B, C, D, বা E) লিখুন:"
+TILES_INTRO = ("প্রথম ছবিটি সম্পূর্ণ দৃশ্য এবং পরের ৪টি ছবি হলো চার কোণের জুম করা অংশ (উপরে-বামে, উপরে-ডানে, "
+               "নিচে-বামে, নিচে-ডানে)। সবগুলো ছবি মিলিয়ে সূক্ষ্ম লেখা ও বিবরণ দেখে উত্তর দিন।\n\n")
+CROP_INTRO = ("প্রথম ছবিটি সম্পূর্ণ দৃশ্য এবং দ্বিতীয় ছবিটি তার একটি অংশ বড় করে দেখানো। "
+              "দুটি ছবি মিলিয়ে সূক্ষ্ম লেখা ও বিবরণ দেখে উত্তর দিন।\n\n")
+IDENTITY = (0, 1, 2, 3, 4)
+
+
+def close_thought_tail(p):
+    if p.endswith("<|turn>model\n"):
+        return p + "<|channel>thought\n<channel|>"
+    if p.endswith("<|channel>thought\n"):
+        return p + "<channel|>"
+    return p
+
+
+def tiles_of(img, overlap=TILE_OVERLAP):
+    w, h = img.size
+    cw, ch = max(1, round(w * (0.5 + overlap / 2))), max(1, round(h * (0.5 + overlap / 2)))
+    return [img, img.crop((0, 0, cw, ch)), img.crop((w - cw, 0, w, ch)), img.crop((0, h - ch, cw, h)),
+            img.crop((w - cw, h - ch, w, h))]
+
+
+def random_crop(img, rng):
+    w, h = img.size
+    area = rng.uniform(*CROP_AREA) * w * h
+    ar = math.exp(rng.uniform(math.log(0.6), math.log(1.6)))
+    cw, ch = int(min(w, max(16, math.sqrt(area * ar)))), int(min(h, max(16, math.sqrt(area / ar))))
+    x, y = int(rng.integers(0, w - cw + 1)), int(rng.integers(0, h - ch + 1))
+    return img.crop((x, y, x + cw, y + ch))
+
+
+def build(row, view, perm=IDENTITY, rng=None):
+    img = load_image(row)
+    opts = clean_options(row)
+    block = "\n".join(f"{l}) {opts[i]}" for l, i in zip(LETTERS, perm))
+    q = f"প্রশ্ন: {row['question_bn'].strip()}\n\nবিকল্পসমূহ:\n{block}{TAIL}"
+    if view == "tiles":
+        images, text = tiles_of(img), TILES_INTRO + q
+    elif view == "crop":
+        images, text = [img, random_crop(img, rng or np.random.default_rng(0))], CROP_INTRO + q
+    else:
+        images, text = [img], q
+    msgs = [{"role": "system", "content": [{"type": "text", "text": SYSTEM}]},
+            {"role": "user", "content": [{"type": "image"} for _ in images] + [{"type": "text", "text": text}]}]
+    return close_thought_tail(processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True,
+                                                            enable_thinking=False)), images
+
+
+def letter_logits(rows, view, soft, perms=None, rng=None):
+    perms = perms or [IDENTITY] * len(rows)
+    built = [build(r, view, p, rng) for r, p in zip(rows, perms)]
+    enc = processor(text=[b[0] for b in built], images=[b[1] for b in built], padding=True, return_tensors="pt",
+                    images_kwargs={"max_soft_tokens": soft})
+    enc = {k: (v.to(DEVICE).to(DTYPE) if k.startswith("pixel_values") else v.to(DEVICE)) if torch.is_tensor(v) else v
+           for k, v in enc.items()}
+    return model(**enc, logits_to_keep=1, use_cache=False).logits[:, -1].float()[:, LETTER_IDS]
+
+
+# %% Checkpoints: continue this run, start from another run's epoch, or start fresh
+def states(run):
+    out = []
+    for p in rg("train_state.json") + ([OUTPUT / "train_state.json"] if (OUTPUT / "train_state.json").is_file() else []):
+        try:
+            s = json.load(open(p))
+        except ValueError:
+            continue
+        if s.get("run_name") == run:
+            out.append((s.get("seen", 0), s.get("epoch", 0), p.parent, s))
+    return sorted(out, key=lambda t: (t[1], t[0]))
+
+
+def copy_forward(src):
+    """Bring an earlier session's epoch adapters, scores and log into this output, so the chain carries everything."""
+    if src.resolve() == OUTPUT.resolve():
+        return
+    for d in sorted((src / "epochs").glob("e*")):
+        if not (OUTPUT / "epochs" / d.name).exists():
+            shutil.copytree(d, OUTPUT / "epochs" / d.name)
+    for name in ("train_log.csv",):
+        if (src / name).is_file() and not (OUTPUT / name).is_file():
+            shutil.copy(src / name, OUTPUT / name)
+
+
+STORE, STORE_FILE = {}, OUTPUT / "eval_scores.jsonl"
+
+
+def load_scores(path):
+    if path.is_file():
+        for line in open(path, encoding="utf-8"):
+            try:
+                r = json.loads(line)
+                STORE[(r["id"], r["tag"])] = np.array(r["L"], dtype=float)
+            except (ValueError, KeyError):
+                pass
+
+
+TARGET_RE = (r".*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)"
+             + (r"|mlp\.(gate_proj|up_proj|down_proj)" if TARGETS == "all" else "") + ")")
+model.config.use_cache = False
+model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+mine = states(RUN_NAME)
+RESUME_DIR = mine[-1][2] if mine and (mine[-1][2] / "latest" / "adapter_config.json").is_file() else None
+if RESUME_DIR:
+    STATE = dict(mine[-1][3])
+    for k, v in dict(EPOCHS=STATE["epochs"], MODE=STATE["mode"], INIT_FROM=STATE.get("init_from"),
+                     TEACHER=STATE.get("teacher", False), SEED=STATE["seed"]).items():
+        if globals()[k] != v:
+            print(f"NOTE: continuing run {RUN_NAME} with its original {k}={v!r} (settings say {globals()[k]!r})")
+            globals()[k] = v
+    copy_forward(RESUME_DIR)
+    load_scores(RESUME_DIR / "eval_scores.jsonl")
+    model = PeftModel.from_pretrained(model, RESUME_DIR / "latest", is_trainable=True)
+    print(f"Continuing run {RUN_NAME} from {RESUME_DIR}: epoch {STATE['epoch']}, {STATE['pos']} questions into it, "
+          f"{STATE['opt_steps']} optimiser steps done")
+else:
+    STATE = dict(run_name=RUN_NAME, mode=MODE, epochs=EPOCHS, seed=SEED, teacher=TEACHER, init_from=INIT_FROM,
+                 start_epoch=0, epoch=1, pos=0, plan=None, seen=0, opt_steps=0, skipped=0, oom=0, wrong={},
+                 wrong_cur=[], epochs_done=[], epoch_eval={}, total_steps=None,
+                 settings=dict(r=LORA_R, alpha=LORA_ALPHA, targets=TARGETS, lr=LR, train_soft=TRAIN_SOFT,
+                               view_mix=VIEW_MIX, extra_per_epoch=EXTRA_PER_EPOCH, hard_replay=HARD_REPLAY_MAX,
+                               label_smooth=LABEL_SMOOTH, pseudo_per_epoch=PSEUDO_PER_EPOCH if TEACHER else 0))
+    if INIT_FROM:
+        run, _, ep = str(INIT_FROM).partition(":")
+        src = states(run)
+        if not src:
+            raise RuntimeError(f"INIT_FROM={INIT_FROM!r}: no output of run {run!r} attached")
+        src_dir, src_state = src[-1][2], src[-1][3]
+        eps = sorted(int(d.name[1:]) for d in (src_dir / "epochs").glob("e*") if (d / "adapter_config.json").is_file())
+        e0 = int(ep[1:]) if ep else (eps[-1] if eps else 0)
+        if e0 not in eps:
+            raise RuntimeError(f"INIT_FROM={INIT_FROM!r}: epoch {e0} not in {src_dir}/epochs (have {eps})")
+        copy_forward(src_dir)
+        for d in (OUTPUT / "epochs").glob("e*"):       # epochs after the starting one do not belong to this branch
+            if int(d.name[1:]) > e0:
+                shutil.rmtree(d)
+        STATE.update(start_epoch=e0, epoch=e0 + 1, init_mode=src_state.get("mode"),
+                     wrong={k: v for k, v in src_state.get("wrong", {}).items() if int(k) <= e0})  # hard replay carries on
+        if src_state.get("mode") != MODE:
+            print(f"WARNING: {run} was trained in mode {src_state.get('mode')!r}, this run is {MODE!r}")
+        model = PeftModel.from_pretrained(model, src_dir / "epochs" / f"e{e0}", is_trainable=True)
+        print(f"Starting from run {run}, epoch {e0} ({src_dir}); this run trains epochs {e0 + 1}–{e0 + EPOCHS}")
+    else:
+        model = get_peft_model(model, LoraConfig(r=LORA_R, lora_alpha=LORA_ALPHA, lora_dropout=LORA_DROPOUT,
+                                                 target_modules=TARGET_RE, bias="none"))
+load_scores(STORE_FILE)
+with open(STORE_FILE, "w", encoding="utf-8") as fh:   # one merged file that the next session can read
+    for (i, t), L in STORE.items():
+        fh.write(json.dumps({"id": i, "tag": t, "L": [round(float(x), 4) for x in L]}) + "\n")
+_out = open(STORE_FILE, "a", encoding="utf-8")
+
+
+def put(rid, tag, L):
+    STORE[(rid, tag)] = np.asarray(L, dtype=float)
+    _out.write(json.dumps({"id": rid, "tag": tag, "L": [round(float(x), 4) for x in L]}) + "\n")
+    _out.flush()
+
+
+model.print_trainable_parameters()
+_kinds = {}
+for n, _ in model.named_modules():
+    m = re.search(r"\.(\w+_proj)\.lora_A$", n) or re.search(r"\.(\w+_proj)\.lora_A\.default$", n)
+    if m:
+        _kinds[m.group(1)] = _kinds.get(m.group(1), 0) + 1
+print("adapted layers:", _kinds)
+assert _kinds, "no trainable parameters — target names did not match"
+if TARGETS == "all" and not INIT_FROM and not RESUME_DIR:
+    assert {"gate_proj", "up_proj", "down_proj"} <= set(_kinds), "MLP layers not adapted: check TARGET_RE"
+params = [p for p in model.parameters() if p.requires_grad]
+try:
+    import bitsandbytes as bnb
+    assert HAS_CUDA
+    optimizer = bnb.optim.AdamW8bit(params, lr=LR, weight_decay=0.0)
+    OPT_NAME = "AdamW8bit"
+except (ImportError, AssertionError, AttributeError):
+    optimizer = torch.optim.AdamW(params, lr=LR, weight_decay=0.0)
+    OPT_NAME = "AdamW"
+scaler = torch.amp.GradScaler("cuda", enabled=HAS_CUDA)
+if RESUME_DIR and (RESUME_DIR / "latest" / "optim.pt").is_file():
+    try:
+        ck = torch.load(RESUME_DIR / "latest" / "optim.pt", map_location="cpu", weights_only=False)
+        optimizer.load_state_dict(ck["optim"])
+        scaler.load_state_dict(ck["scaler"])
+        print("optimiser state restored")
+    except Exception as e:  # noqa: BLE001
+        print(f"WARNING: optimiser state not restored ({type(e).__name__}: {e}); continuing with fresh moments")
+print(f"optimiser {OPT_NAME}")
+
+# %% The plan: which questions, in which epoch, with which answer position and view
+POOLS = {"comp": FIT, "hard": FIT, "extra": EXTRA, "pseudo": PSEUDO}
+FIRST_EPOCH, LAST_EPOCH = STATE["start_epoch"] + 1, STATE["start_epoch"] + STATE["epochs"]
+
+
+def make_plan(e):
+    rng = np.random.default_rng([STATE["seed"], 1000 + e])
+    plan = [["comp", i] for i in range(len(FIT))]
+    if EXTRA and EXTRA_PER_EPOCH:
+        plan += [["extra", int(i)] for i in rng.choice(len(EXTRA), min(EXTRA_PER_EPOCH, len(EXTRA)), replace=False)]
+    if STATE["teacher"] and PSEUDO and PSEUDO_PER_EPOCH:
+        plan += [["pseudo", int(i)] for i in rng.choice(len(PSEUDO), min(PSEUDO_PER_EPOCH, len(PSEUDO)), replace=False)]
+    hard = STATE["wrong"].get(str(e - 1), [])
+    if HARD_REPLAY_MAX and hard:
+        plan += [["hard", int(i)] for i in rng.choice(hard, min(len(hard), HARD_REPLAY_MAX), replace=False)]
+    return [plan[i] for i in rng.permutation(len(plan))]
+
+
+def example(e, j, kind, idx):
+    """(row, view, perm, target) for the j-th question of epoch e: reproducible, so a resumed session repeats it."""
+    rng = np.random.default_rng([STATE["seed"], e, j])
+    row = POOLS[kind][idx]
+    view = str(rng.choice(list(VIEW_MIX), p=np.array(list(VIEW_MIX.values())) / sum(VIEW_MIX.values())))
+    if kind == "pseudo":
+        perm = tuple(int(x) for x in rng.permutation(5))
+        return row, view, perm, ("soft", TEACH[row["id"]][list(perm)]), rng
+    gold = LETTERS.index(row["answer"])
+    if kind == "comp":
+        slot = (idx + e) % 5                       # Latin square: 5 consecutive epochs → every letter once
+    elif kind == "hard":
+        slot = (idx + e + 1 + int(rng.integers(4))) % 5   # a different letter from this epoch's first showing
+    else:
+        slot = int(rng.integers(5))
+    rest = [int(x) for x in rng.permutation([o for o in range(5) if o != gold])]
+    perm = tuple(rest[:slot] + [gold] + rest[slot:])
+    return row, view, perm, ("hard", slot), rng
+
+
+if STATE["total_steps"] is None:
+    per_epoch = len(FIT) + min(EXTRA_PER_EPOCH, len(EXTRA)) + (min(PSEUDO_PER_EPOCH, len(PSEUDO)) if STATE["teacher"] else 0)
+    est = STATE["epochs"] * per_epoch + (STATE["epochs"] - (0 if STATE["wrong"] else 1)) * min(HARD_REPLAY_MAX, 0.15 * len(FIT))
+    STATE["total_steps"] = max(2, math.ceil(est / GRAD_ACCUM))
+TOTAL_STEPS = STATE["total_steps"]
+
+
+def lr_at(step):   # linear warm-up, then cosine to MIN_LR_FRAC over the whole run (all sessions)
+    if step < WARMUP_STEPS:
+        return LR * (step + 1) / WARMUP_STEPS
+    t = min(1.0, (step - WARMUP_STEPS) / max(1, TOTAL_STEPS - WARMUP_STEPS))
+    return LR * (MIN_LR_FRAC + (1 - MIN_LR_FRAC) * 0.5 * (1 + math.cos(math.pi * t)))
+
+
+def save_state():
+    json.dump(STATE, open(OUTPUT / "train_state.json", "w"), indent=0)
+
+
+def save_latest():
+    model.save_pretrained(OUTPUT / "latest", selected_adapters=["default"])
+    if (OUTPUT / "latest" / "default").is_dir():     # older peft nests non-default names; keep a flat folder
+        for f in (OUTPUT / "latest" / "default").iterdir():
+            shutil.move(str(f), OUTPUT / "latest" / f.name)
+    torch.save({"optim": optimizer.state_dict(), "scaler": scaler.state_dict()}, OUTPUT / "latest" / "optim.pt")
+    save_state()
+
+
+def save_epoch(e):
+    """This epoch's adapter in fp16 (half the size; the soup and later runs start from these)."""
+    from safetensors.torch import load_file, save_file
+    d = OUTPUT / "epochs" / f"e{e}"
+    model.save_pretrained(d, selected_adapters=["default"])
+    f = d / "adapter_model.safetensors"
+    save_file({k: v.to(torch.float16).contiguous() for k, v in load_file(f).items()}, f)
+
+
+# %% Quick held-out check (used after every epoch) and the final scorer
+@torch.inference_mode()
+def score(ids, tag, soft, bs=2, stop_at=None):
+    todo = [i for i in ids if (i, tag) not in STORE]
+    t0 = time.time()
+    for k in tqdm(range(0, len(todo), bs), desc=tag, leave=False):
+        if stop_at and time.time() > stop_at:
+            print(f"  {tag}: stopped for time ({k}/{len(todo)} scored); the next session finishes it")
+            return False
+        rows = [ROW[i] for i in todo[k:k + bs]]
+        try:
+            L = letter_logits(rows, "full", soft).cpu().numpy()
+        except torch.cuda.OutOfMemoryError:
+            free_gpu()
+            L = np.stack([letter_logits([r], "full", soft).cpu().numpy()[0] for r in rows])
+        for r, l in zip(rows, L):
+            put(r["id"], tag, l)
+    if todo:
+        print(f"  {tag}: {len(todo)} questions in {(time.time() - t0) / 60:.1f} min")
+    return True
+
+
+acc_of = lambda tag, ids: float(np.mean([np.argmax(STORE[(i, tag)]) == GOLD[i] for i in ids if (i, tag) in STORE]))
+
+# %% Training
+LOG = pd.read_csv(OUTPUT / "train_log.csv").to_dict("records") if (OUTPUT / "train_log.csv").is_file() else []
+STOP_AT = DEADLINE - 20 * 60
+QUICK_SEC = 3.0 * len(EVAL_QUICK)
+run_loss = run_hit = run_n = 0.0
+t_start, last_save, n_timed, sec = time.time(), time.time(), 0, None
+model.train()
+optimizer.zero_grad(set_to_none=True)
+stopped = False
+SEEN0 = STATE["seen"]
+while STATE["epoch"] <= LAST_EPOCH and not stopped:
+    e = STATE["epoch"]
+    if STATE["plan"] is None:
+        STATE.update(plan=make_plan(e), pos=0, wrong_cur=[])
+        counts = pd.Series([k for k, _ in STATE["plan"]]).value_counts().to_dict()
+        print(f"\nEpoch {e} ({e - STATE['start_epoch']} of {STATE['epochs']} in this run): {len(STATE['plan'])} "
+              f"questions {counts}")
+    plan = STATE["plan"]
+    bar = tqdm(total=len(plan), initial=STATE["pos"], desc=f"epoch {e}")
+    while STATE["pos"] < len(plan):
+        if STATE["seen"] % GRAD_ACCUM == 0 and (time.time() > STOP_AT or (SESSION_MAX_QUESTIONS and
+                                                                     STATE["seen"] - SEEN0 >= SESSION_MAX_QUESTIONS)):
+            print(f"\nSession time used up at {hours():.2f} h: saving; attach this output to continue")
+            stopped = True
+            break
+        j = STATE["pos"]
+        kind, idx = plan[j]
+        row, view, perm, (ttype, target), rng = example(e, j, kind, idx)
+        loss = None
+        for v in ([view, "full"] if view != "full" else ["full"]):
+            try:
+                lg = letter_logits([row], v, TRAIN_SOFT, [perm], rng)
+                logp = F.log_softmax(lg[0], -1)
+                if ttype == "hard":
+                    loss = -((1 - LABEL_SMOOTH) * logp[target] + LABEL_SMOOTH * logp.mean())
+                    hit = int(lg[0].argmax().item() == target)
+                else:
+                    q = torch.tensor(target, dtype=logp.dtype, device=logp.device)
+                    loss = -(q * logp).sum() * PSEUDO_WEIGHT
+                    hit = int(lg[0].argmax().item() == int(np.argmax(target)))
+                if torch.isfinite(loss):
+                    scaler.scale(loss / GRAD_ACCUM).backward()
+                break
+            except torch.cuda.OutOfMemoryError:
+                loss = None
+                STATE["oom"] += 1
+                free_gpu()
+        if loss is not None and torch.isfinite(loss):
+            run_loss += loss.item()
+            run_hit += hit
+            run_n += 1
+            if kind == "comp" and not hit:
+                STATE["wrong_cur"].append(idx)
+        else:
+            STATE["skipped"] += 1
+        STATE["pos"] = j + 1
+        STATE["seen"] += 1
+        bar.update(1)
+        if STATE["seen"] % GRAD_ACCUM == 0:
+            for g in optimizer.param_groups:
+                g["lr"] = lr_at(STATE["opt_steps"])
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+            optimizer.zero_grad(set_to_none=True)
+            STATE["opt_steps"] += 1
+            n_timed += GRAD_ACCUM
+            if n_timed == 2 * GRAD_ACCUM or STATE["opt_steps"] % 25 == 0:
+                sec = (time.time() - t_start) / n_timed
+                left_q = (len(plan) - STATE["pos"]) + (LAST_EPOCH - e) * TOTAL_STEPS * GRAD_ACCUM / STATE["epochs"]
+                if n_timed == 2 * GRAD_ACCUM:
+                    per_sess = (TIME_BUDGET_H - 0.6) * 3600 / sec
+                    print(f"\n{sec:.1f} s per training question → the rest of the run ≈ {left_q * sec / 3600:.1f} h "
+                          f"of training ≈ {math.ceil(left_q / per_sess)} session(s) of {TIME_BUDGET_H} h "
+                          f"(≈ {per_sess:.0f} questions per session). Memory: "
+                          + ", ".join(f"GPU{d} {torch.cuda.max_memory_allocated(d) / 2**30:.1f} GB" for d in range(N_GPU)))
+            if STATE["opt_steps"] % 25 == 0:
+                LOG.append(dict(epoch=e, step=STATE["opt_steps"], seen=STATE["seen"], hours=round(hours(), 3),
+                                loss=run_loss / max(run_n, 1), train_acc=run_hit / max(run_n, 1),
+                                lr=optimizer.param_groups[0]["lr"], skipped=STATE["skipped"], oom=STATE["oom"]))
+                print(f"  epoch {e} step {LOG[-1]['step']}/{TOTAL_STEPS}: loss {LOG[-1]['loss']:.3f}, "
+                      f"train accuracy {LOG[-1]['train_acc']:.2f}, lr {LOG[-1]['lr']:.1e}")
+                pd.DataFrame(LOG).to_csv(OUTPUT / "train_log.csv", index=False)
+                run_loss = run_hit = run_n = 0.0
+            if time.time() - last_save > SAVE_EVERY_MIN * 60:
+                save_latest()
+                last_save = time.time()
+    bar.close()
+    if stopped:
+        break
+    # ---- end of epoch e
+    if STATE["seen"] % GRAD_ACCUM:          # flush a partial accumulation at the very end
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(params, 1.0)
+        scaler.step(optimizer)
+        scaler.update()
+        optimizer.zero_grad(set_to_none=True)
+        STATE["opt_steps"] += 1
+        STATE["seen"] += GRAD_ACCUM - STATE["seen"] % GRAD_ACCUM
+    save_epoch(e)
+    STATE["wrong"][str(e)] = sorted(set(STATE["wrong_cur"]))
+    STATE["epochs_done"].append(e)
+    msg = f"Epoch {e} done at {hours():.2f} h; {len(STATE['wrong'][str(e)])} competition questions answered wrong in training"
+    if EVAL_QUICK and time.time() + QUICK_SEC < STOP_AT:
+        model.eval()
+        tag = f"{RUN_NAME}-e{e}-q{TRAIN_SOFT}"
+        if score(EVAL_QUICK, tag, TRAIN_SOFT, stop_at=STOP_AT):
+            STATE["epoch_eval"][str(e)] = acc_of(tag, EVAL_QUICK)
+            msg += f" | held-out check ({len(EVAL_QUICK)} questions, {TRAIN_SOFT} tokens): {STATE['epoch_eval'][str(e)]:.4f}"
+        model.train()
+    print(msg)
+    STATE.update(epoch=e + 1, plan=None, pos=0, wrong_cur=[])
+    save_latest()
+    last_save = time.time()
+save_latest()   # also (above all) when the session stopped for time
+finished = STATE["epoch"] > LAST_EPOCH
+model.eval()
+free_gpu()
+print(f"\nTraining {'finished' if finished else 'paused'} at {hours():.2f} h: epochs done {STATE['epochs_done']}, "
+      f"{STATE['opt_steps']}/{TOTAL_STEPS} optimiser steps, {STATE['skipped']} skipped, {STATE['oom']} out-of-memory retries")
+if STATE["epoch_eval"]:
+    print("held-out check after each epoch:", {f"e{k}": round(v, 4) for k, v in STATE["epoch_eval"].items()})
+
+# %% Model soup: exact average of the last N epochs' weight changes
+def make_soup(dirs, out):
+    """LoRA i changes a weight by s_i·B_i·A_i. Stacking the A's and the scaled B's side by side gives one LoRA of rank
+    Σr_i whose change is Σ s_i·B_i·A_i / N: exactly the average. (Averaging A's and B's separately is not.)"""
+    from safetensors.torch import load_file, save_file
+    cfgs = [json.load(open(d / "adapter_config.json")) for d in dirs]
+    sds = [load_file(d / "adapter_model.safetensors") for d in dirs]
+    n, new = len(dirs), {}
+    for key in sds[0]:
+        if ".lora_A." in key:
+            new[key] = torch.cat([sd[key].float() for sd in sds], 0)
+        elif ".lora_B." in key:
+            parts = []
+            for sd, c in zip(sds, cfgs):
+                r = sd[key].shape[1]
+                s = c["lora_alpha"] / (math.sqrt(r) if c.get("use_rslora") else r)
+                parts.append(sd[key].float() * s / n)
+            new[key] = torch.cat(parts, 1)
+        else:
+            new[key] = torch.stack([sd[key].float() for sd in sds]).mean(0)
+    r_new = sum(c["r"] for c in cfgs)
+    cfg = dict(cfgs[0], r=r_new, lora_alpha=r_new, use_rslora=False, rank_pattern={}, alpha_pattern={})
+    out.mkdir(parents=True, exist_ok=True)
+    json.dump(cfg, open(out / "adapter_config.json", "w"), indent=1)
+    save_file({k: v.to(torch.float16).contiguous() for k, v in new.items()}, out / "adapter_model.safetensors")
+    return r_new
+
+
+EP_DIRS = sorted((d for d in (OUTPUT / "epochs").glob("e*") if (d / "adapter_config.json").is_file()),
+                 key=lambda d: int(d.name[1:]))
+SOUP = None
+if finished and EP_DIRS:
+    pick = EP_DIRS[-max(1, SOUP_LAST):]
+    if not (OUTPUT / "adapter" / "adapter_config.json").is_file():
+        r_new = make_soup(pick, OUTPUT / "adapter")
+        json.dump({"epochs": [d.name for d in pick], "rank": r_new}, open(OUTPUT / "adapter" / "soup.json", "w"))
+        print(f"soup of {[d.name for d in pick]} → adapter/ (rank {r_new}); the tiled inference notebook loads it as is")
+    SOUP = OUTPUT / "adapter"
+
+# %% Final held-out scores (holdout mode), team-format files, comparison with earlier runs
+SEC = {}
+
+
+def write_npz(tag, key):
+    ids = [i for i in EVAL if (i, tag) in STORE]
+    L = np.stack([STORE[(i, tag)] for i in ids])
+    P = np.exp(L - L.max(1, keepdims=True))
+    P /= P.sum(1, keepdims=True)
+    out = OUTPUT / f"{key}__train__bnsys__id__s0of1.npz"
+    np.savez(out, ids=np.array(ids), probs=P[:, None].astype(np.float32), mass=np.full((len(ids), 1), np.nan),
+             ntok=np.zeros(len(ids), np.int32), secs=np.zeros(len(ids), np.float32), nan=np.zeros((len(ids), 1), bool),
+             meta=np.array(json.dumps({"key": key, "split": "train", "held_out": "fold0", "run": RUN_NAME})))
+    return out
+
+
+FINAL = {}
+if finished and EVAL:
+    optimizer.state.clear()          # saved already; frees GPU memory for the soup
+    free_gpu()
+    for which in sorted(FINAL_EVAL, key=lambda w: w != "last"):   # "last" first: its adapter is replaced by the soup
+        tag = f"{RUN_NAME}-{which}-full{FINAL_SOFT}"
+        if which == "soup":
+            if SOUP is None:
+                continue
+            if "soup" not in model.peft_config:
+                try:
+                    model.load_adapter(SOUP, adapter_name="soup", autocast_adapter_dtype=False)
+                except TypeError:
+                    model.load_adapter(SOUP, adapter_name="soup")
+            model.set_adapter("soup")
+            if "default" in model.peft_config:
+                model.delete_adapter("default")
+        elif "default" not in model.peft_config:
+            continue
+        free_gpu()
+        if score(EVAL, tag, FINAL_SOFT, stop_at=DEADLINE - 10 * 60):
+            key = f"gemma4-31b-{RUN_NAME}-{which}-full{FINAL_SOFT}"
+            FINAL[which] = acc_of(tag, EVAL)
+            print(f"{which}: {FINAL[which]:.4f} on {len(EVAL)} held-out questions → {write_npz(tag, key).name}")
+        else:
+            break
+_out.close()
+
+
+def mcnemar_p(a, b):
+    n01, n10 = int((~a & b).sum()), int((a & ~b).sum())
+    n = n01 + n10
+    return 1.0 if n == 0 else min(1.0, 2 * sum(math.comb(n, i) for i in range(min(n01, n10) + 1)) / 2 ** n)
+
+
+table = []
+if FINAL:
+    best = max(FINAL, key=FINAL.get)
+    mine_c = np.array([np.argmax(STORE[(i, f"{RUN_NAME}-{best}-full{FINAL_SOFT}")]) == GOLD[i] for i in EVAL])
+    others = {}
+    for f in rg("gemma4-31b-*__train__*.npz"):
+        if re.fullmatch(rf"gemma4-31b-{re.escape(RUN_NAME)}-(last|soup)-full\d+", f.name.split("__")[0]):
+            continue
+        ids, P = _probs(f)
+        d = dict(zip(ids, P))
+        if all(i in d for i in EVAL):
+            others[f.name.split("__")[0]] = np.array([d[i].argmax() == GOLD[i] for i in EVAL])
+    for name, c in others.items():
+        table.append(dict(run=name, acc=round(c.mean(), 4), this_run=round(mine_c.mean(), 4),
+                          this_fixes=int((mine_c & ~c).sum()), this_breaks=int((~mine_c & c).sum()),
+                          p=round(mcnemar_p(c, mine_c), 3)))
+    if table:
+        print(f"\nThis run ({RUN_NAME}, {best}) against the other held-out files found:")
+        print(pd.DataFrame(table).to_string(index=False))
+        print("this_fixes / this_breaks: held-out questions this run gets right and the other wrong, and the reverse. "
+              "p < 0.05: the difference is unlikely to be luck.")
+json.dump(dict(run=RUN_NAME, hours=round(hours(), 2), finished=finished, final=FINAL, epoch_check=STATE["epoch_eval"],
+               steps=f"{STATE['opt_steps']}/{TOTAL_STEPS}", settings=STATE["settings"], init_from=STATE.get("init_from"),
+               teacher=STATE["teacher"], optimiser=OPT_NAME, sec_per_question=sec, compare=table, log_tail=LOG[-5:]),
+          open(OUTPUT / "finetune_report.json", "w"), indent=1, default=str)
+print("\nNext:", "attach this output to a new session (same RUN_NAME) to continue training" if not finished else
+      ("finish the held-out scoring: run again with this output attached" if EVAL and len(FINAL) < len(FINAL_EVAL) else
+       "run ft31_tiled_pipeline with this output attached (it loads adapter/, the soup) for the test answers"))
