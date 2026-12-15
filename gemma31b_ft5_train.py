@@ -12,7 +12,7 @@
 # | **Answer position rotated each epoch** (Latin square) | across 5 epochs a question's answer sits once under each of A–E (the other 4 options in random order), so the model cannot memorise "this one is C" and the letters stay balanced in every epoch |
 # | **Zoom views as extra examples**: 12% *full + one random close-up*, 8% *full + 4 corner zooms* (the exact tiled prompt the inference pipeline uses) | teaches reading small text and details; the tiled pass at inference becomes a view the model was trained on |
 # | **Hard-question replay**: questions answered wrong in an epoch come back once more next epoch (≤ 300, different order and view) | more practice where it is needed, capped so noisy questions cannot dominate |
-# | **Curated extra questions** (from run #2: +0.5 points) | a fresh sample of 600 each epoch, so 3,000 different ones over the run |
+# | **The whole curated set, efficiently** (run #2: +0.5 points with 2,000 random ones) | ranked by similarity to the competition questions and split into one part per epoch, so the 5 epochs see every one of the ~13,500 exactly once; an extra question the model already answers with ≥ 90% gets no backward pass (≈ ⅓ of the cost), so the time goes to the ones it still gets wrong |
 # | **Model soup of the last 3 epochs, exact** | the three adapters are joined side by side (rank 3 × 32), which is *exactly* the average of their weight changes (averaging the two LoRA matrices separately is not); usually steadier than any one epoch, and costs no inference time |
 # | **8-bit AdamW, label smoothing 0.05** | the optimiser for 4× more adapter weights fits on a T4; slightly softer probabilities stack better |
 # | **Optional teacher** (`TEACHER = True`): our ensemble's answers on the test questions as soft targets | see "Continuing after epoch 5" below |
@@ -23,7 +23,7 @@
 # Notebook output*), or list it in `CKPT_NOTEBOOKS` (downloaded with kagglehub). It continues exactly where it
 # stopped: same question order, optimiser state and learning-rate schedule. The step-2 printout gives the measured
 # speed and the number of sessions the whole run needs (expect ≈ 5 sessions; decide after the first 20 minutes
-# whether to lower `EXTRA_PER_EPOCH` or `EPOCHS`, and do not change the settings after that).
+# whether to set `EXTRA_PER_EPOCH` to a number (e.g. 1500: the most relevant 1,500 of each epoch's part) or lower `EPOCHS`, and do not change the settings after that).
 #
 # ## Continuing after epoch 5 (and testing the ensemble as a teacher)
 # Yes: a finished run can be continued from any saved epoch. Set `INIT_FROM = "ft5:e5"`, a new `RUN_NAME`, and
@@ -71,7 +71,11 @@ CROP_AREA = (0.12, 0.45)        # a close-up covers 12–45% of the image
 TILE_OVERLAP = 0.10             # as in ft31_tiled_pipeline
 HARD_REPLAY_MAX = 300           # questions wrong in an epoch, repeated once in the next one (0 = off)
 EXTRA_JSONL = ["curated_external_vqa.jsonl", "extra_clean.jsonl"]   # leak-checked curated set (run #2)
-EXTRA_PER_EPOCH = 600           # a fresh random sample each epoch (0 = competition questions only)
+EXTRA_PER_EPOCH = "all"         # "all": the whole pool, split into one part per epoch (no repeats: 5 epochs = every
+                                # extra question once). A number N: the N most relevant of each epoch's part. 0 = none
+EXTRA_RANK = True               # most relevant first (character n-gram similarity to the competition questions)
+EXTRA_EASY_SKIP = 0.90          # an extra question already answered with ≥ 90% probability gets no backward pass
+                                # (≈ ⅓ of the cost: the run can afford the whole pool). None = always train on it
 SOUP_LAST = 3                   # average the last N epochs (1 = no soup)
 EPOCH_EVAL_N = 200              # quick held-out check after every epoch (fixed 200 of the 596, 280 tokens, ~8 min)
 FINAL_EVAL = ["last", "soup"]   # scored on all 596 held-out questions at FINAL_SOFT once training is finished
@@ -231,10 +235,34 @@ if _xf:
         if (img_dir / img).is_file():
             EXTRA.append({"id": f"ext_{n}", "image": str(img_dir / img), "question_bn": r.get("question_bn") or
                           r.get("question", ""), "options_bn": opts, "answer": ans})
-    print(f"extra questions: {len(EXTRA)} usable from {xf}; {EXTRA_PER_EPOCH} per epoch")
+    print(f"extra questions: {len(EXTRA)} usable from {xf}; per epoch: {EXTRA_PER_EPOCH}")
 else:
     print("no extra questions")
 
+
+
+def extra_order():
+    """Extra questions, most relevant first: mean of the 5 highest character n-gram (TF-IDF) similarities to the
+    competition's training questions (folds 1–4 only, never the held-out ones) and test questions (text only)."""
+    order = np.random.default_rng(SEED + 7).permutation(len(EXTRA))
+    if not (EXTRA_RANK and EXTRA):
+        return order
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    txt = lambda r: str(r["question_bn"]) + " " + " ".join(map(str, r["options_bn"]))
+    comp = [txt(r) for r in FIT + test_data]
+    vec = TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 4), min_df=2, max_features=300_000, sublinear_tf=True)
+    X = vec.fit_transform(comp + [txt(EXTRA[i]) for i in order])
+    C, E = X[:len(comp)], X[len(comp):]
+    sim = np.zeros(E.shape[0])
+    for a in range(0, E.shape[0], 2000):
+        S = (E[a:a + 2000] @ C.T).toarray()
+        sim[a:a + 2000] = np.sort(S, 1)[:, -5:].mean(1)
+    print(f"extra questions ranked by similarity to the competition questions: top {sim.max():.2f}, "
+          f"median {np.median(sim):.2f}, bottom {sim.min():.2f}")
+    return order[np.argsort(-sim, kind="stable")]
+
+
+EXTRA_ORDER = [int(i) for i in extra_order()]
 LETTER_PREFIX = re.compile(r"^[A-Ea-e][\)\.\:\-]\s*")
 clean_options = lambda row: [LETTER_PREFIX.sub("", str(o).strip()) for o in row["options_bn"]]
 
@@ -518,6 +546,9 @@ if RESUME_DIR:
         if globals()[k] != v:
             print(f"NOTE: continuing run {RUN_NAME} with its original {k}={v!r} (settings say {globals()[k]!r})")
             globals()[k] = v
+    if STATE.get("extra_n", len(EXTRA)) != len(EXTRA):
+        print(f"WARNING: the extra-question file changed ({STATE['extra_n']} → {len(EXTRA)} questions). The current "
+              "epoch's plan refers to the old file: attach the same file as before")
     copy_forward(RESUME_DIR)
     load_scores(RESUME_DIR / "eval_scores.jsonl")
     model = PeftModel.from_pretrained(model, RESUME_DIR / "latest", is_trainable=True)
@@ -525,7 +556,7 @@ if RESUME_DIR:
           f"{STATE['opt_steps']} optimiser steps done")
 else:
     STATE = dict(run_name=RUN_NAME, mode=MODE, epochs=EPOCHS, seed=SEED, teacher=TEACHER, init_from=INIT_FROM,
-                 start_epoch=0, epoch=1, pos=0, plan=None, seen=0, opt_steps=0, skipped=0, oom=0, wrong={},
+                 start_epoch=0, epoch=1, extra_n=len(EXTRA), pos=0, plan=None, seen=0, opt_steps=0, skipped=0, oom=0, wrong={},
                  wrong_cur=[], epochs_done=[], epoch_eval={}, total_steps=None,
                  settings=dict(r=LORA_R, alpha=LORA_ALPHA, targets=TARGETS, lr=LR, train_soft=TRAIN_SOFT,
                                view_mix=VIEW_MIX, extra_per_epoch=EXTRA_PER_EPOCH, hard_replay=HARD_REPLAY_MAX,
@@ -601,11 +632,19 @@ POOLS = {"comp": FIT, "hard": FIT, "extra": EXTRA, "pseudo": PSEUDO}
 FIRST_EPOCH, LAST_EPOCH = STATE["start_epoch"] + 1, STATE["start_epoch"] + STATE["epochs"]
 
 
+def extra_part(e):
+    """Epoch e's share of the ranked pool: rank k goes to part k mod EPOCHS, so every epoch gets a similar mix and
+    no question repeats within a run; with a number, the most relevant N of that part."""
+    k = STATE["epochs"]
+    part = EXTRA_ORDER[(e - STATE["start_epoch"] - 1) % k::k]
+    return part if EXTRA_PER_EPOCH == "all" else part[:int(EXTRA_PER_EPOCH)]
+
+
 def make_plan(e):
     rng = np.random.default_rng([STATE["seed"], 1000 + e])
     plan = [["comp", i] for i in range(len(FIT))]
     if EXTRA and EXTRA_PER_EPOCH:
-        plan += [["extra", int(i)] for i in rng.choice(len(EXTRA), min(EXTRA_PER_EPOCH, len(EXTRA)), replace=False)]
+        plan += [["extra", i] for i in extra_part(e)]
     if STATE["teacher"] and PSEUDO and PSEUDO_PER_EPOCH:
         plan += [["pseudo", int(i)] for i in rng.choice(len(PSEUDO), min(PSEUDO_PER_EPOCH, len(PSEUDO)), replace=False)]
     hard = STATE["wrong"].get(str(e - 1), [])
@@ -635,7 +674,7 @@ def example(e, j, kind, idx):
 
 
 if STATE["total_steps"] is None:
-    per_epoch = len(FIT) + min(EXTRA_PER_EPOCH, len(EXTRA)) + (min(PSEUDO_PER_EPOCH, len(PSEUDO)) if STATE["teacher"] else 0)
+    per_epoch = len(FIT) + (len(extra_part(FIRST_EPOCH)) if EXTRA and EXTRA_PER_EPOCH else 0) + (min(PSEUDO_PER_EPOCH, len(PSEUDO)) if STATE["teacher"] else 0)
     est = STATE["epochs"] * per_epoch + (STATE["epochs"] - (0 if STATE["wrong"] else 1)) * min(HARD_REPLAY_MAX, 0.15 * len(FIT))
     STATE["total_steps"] = max(2, math.ceil(est / GRAD_ACCUM))
 TOTAL_STEPS = STATE["total_steps"]
@@ -734,7 +773,11 @@ while STATE["epoch"] <= LAST_EPOCH and not stopped:
                     q = torch.tensor(target, dtype=logp.dtype, device=logp.device)
                     loss = -(q * logp).sum() * PSEUDO_WEIGHT
                     hit = int(lg[0].argmax().item() == int(np.argmax(target)))
-                if torch.isfinite(loss):
+                easy = (kind == "extra" and EXTRA_EASY_SKIP and ttype == "hard"
+                        and float(logp[target].exp()) >= EXTRA_EASY_SKIP)
+                if easy:
+                    STATE["easy_skipped"] = STATE.get("easy_skipped", 0) + 1   # no backward pass: ≈ ⅓ of the cost
+                elif torch.isfinite(loss):
                     scaler.scale(loss / GRAD_ACCUM).backward()
                 break
             except torch.cuda.OutOfMemoryError:
@@ -814,7 +857,8 @@ finished = STATE["epoch"] > LAST_EPOCH
 model.eval()
 free_gpu()
 print(f"\nTraining {'finished' if finished else 'paused'} at {hours():.2f} h: epochs done {STATE['epochs_done']}, "
-      f"{STATE['opt_steps']}/{TOTAL_STEPS} optimiser steps, {STATE['skipped']} skipped, {STATE['oom']} out-of-memory retries")
+      f"{STATE['opt_steps']}/{TOTAL_STEPS} optimiser steps, {STATE['skipped']} skipped, {STATE['oom']} out-of-memory retries, "
+      f"{STATE.get('easy_skipped', 0)} easy extra questions without a backward pass")
 if STATE["epoch_eval"]:
     print("held-out check after each epoch:", {f"e{k}": round(v, 4) for k, v in STATE["epoch_eval"].items()})
 
