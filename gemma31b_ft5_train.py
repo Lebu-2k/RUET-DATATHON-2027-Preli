@@ -150,6 +150,12 @@ def ensure_packages():
     print("packages ready")
 
 
+def print_versions():
+    from importlib.metadata import version
+    print("versions:", {p: version(p) for p in ("torch", "transformers", "bitsandbytes", "peft", "accelerate",
+                                                "huggingface_hub")})
+
+
 RUN_START = time.time()
 DEADLINE = RUN_START + TIME_BUDGET_H * 3600
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -208,6 +214,7 @@ ROOTS = [INPUT] + [p for p in [_kagglehub("dataset", COMP_DATASET, "train.jsonl"
                                _kagglehub("dataset", EXTRA_DATASET, EXTRA_JSONL[0]) if EXTRA_PER_EPOCH else None]
                    + [_kagglehub("notebook", h) for h in CKPT_NOTEBOOKS] if p]
 rg = lambda pattern: sorted({p for r in ROOTS if r.exists() for p in r.rglob(pattern) if ".ipynb_checkpoints" not in str(p)})
+print_versions()
 print(f"GPUs: {N_GPU} | run {RUN_NAME} | {MODE} | LoRA r{LORA_R} on {TARGETS} | budget {TIME_BUDGET_H} h")
 
 # %% Data and the held-out split (identical in every notebook of this pipeline)
@@ -394,7 +401,22 @@ def find_model():
     return cands[0]
 
 
-def fix_for_t4(model):
+def _checkpoint_reader(model_path):
+    """name → tensor straight from the model's safetensors files (to rebuild layers the loader got wrong)."""
+    from safetensors import safe_open
+    idx = Path(model_path) / "model.safetensors.index.json"
+    wmap = json.load(open(idx))["weight_map"] if idx.is_file() else \
+        {k: "model.safetensors" for k in safe_open(Path(model_path) / "model.safetensors", "pt").keys()}
+
+    def read(key):
+        if key not in wmap:
+            return None
+        with safe_open(Path(model_path) / wmap[key], "pt") as f:
+            return f.get_tensor(key)
+    return read
+
+
+def fix_for_t4(model, model_path=None):
     """Run #1's repairs: wrongly-wrapped Linear4bit → nn.Linear, fp16 compute, bf16 → fp16 via CPU staging."""
     if not HAS_CUDA:
         return
@@ -403,7 +425,7 @@ def fix_for_t4(model):
         from accelerate.hooks import add_hook_to_module
     except ImportError:
         return
-    n_q, fixed, bad = 0, [], []
+    n_q, fixed, bad, reloaded, read = 0, [], [], 0, None
     for name, mod in list(model.named_modules()):
         if not isinstance(mod, bnb.nn.Linear4bit):
             continue
@@ -413,14 +435,26 @@ def fix_for_t4(model):
             mod.compute_dtype = torch.float16
             w.quant_state.dtype = torch.float16
             n_q += 1
-        elif not packed and w.ndim == 2 and w.is_floating_point():
-            # a full-precision weight wrapped as 4-bit (e.g. the vision tower's input_proj): make it a plain layer
+        elif w.ndim == 2 and w.shape[1] != 1 and getattr(w, "quant_state", None) is None:
+            # a layer the checkpoint keeps in full precision (vision tower: llm_int8_skip_modules) but the loader
+            # wrapped as 4-bit. Float weight: use it. uint8 weight: the values were cast to bytes (destroyed), so
+            # read the original from the checkpoint file.
+            if w.is_floating_point():
+                W, B = w.data, (mod.bias.data if mod.bias is not None else None)
+            else:
+                read = read or (_checkpoint_reader(model_path) if model_path else None)
+                W = read(name + ".weight") if read else None
+                B = read(name + ".bias") if (read and mod.bias is not None) else None
+                if W is None or tuple(W.shape) != tuple(w.shape):
+                    bad.append(f"{name} {tuple(w.shape)} {w.dtype}")
+                    continue
+                reloaded += 1
             lin = torch.nn.Linear(w.shape[1], w.shape[0], bias=mod.bias is not None, device=w.device,
                                   dtype=torch.float16)
             with torch.no_grad():
-                lin.weight.copy_(w.data.to(torch.float16))
+                lin.weight.copy_(W.to(lin.weight.device, torch.float16))
                 if mod.bias is not None:
-                    lin.bias.copy_(mod.bias.data.to(torch.float16))
+                    lin.bias.copy_((B if B is not None else mod.bias.data).to(lin.weight.device, torch.float16))
             if hasattr(mod, "_hf_hook"):
                 add_hook_to_module(lin, mod._hf_hook)
             parent, child = name.rsplit(".", 1) if "." in name else ("", name)
@@ -429,6 +463,7 @@ def fix_for_t4(model):
         else:
             bad.append(f"{name} {tuple(w.shape)} {w.dtype}")
     print(f"[T4 fix] {n_q} 4-bit layers ok, {len(fixed)} full-precision layers unwrapped "
+          f"({reloaded} re-read from the checkpoint) "
           f"{fixed[:3]}{' …' if len(fixed) > 3 else ''}")
     if bad:
         raise RuntimeError(f"4-bit layers without their quantisation data: {bad[:5]}")
@@ -459,7 +494,7 @@ if HAS_CUDA:
     kw.update(device_map="auto", max_memory={**{k: v for k, v in MAX_MEMORY.items() if k < N_GPU},
                                              "cpu": f"{CPU_OFFLOAD_GIB}GiB"})
 model = AutoModelForImageTextToText.from_pretrained(MODEL_PATH, **kw)
-fix_for_t4(model)
+fix_for_t4(model, MODEL_PATH)
 if HAS_CUDA and any(str(d) in ("cpu", "disk") for d in getattr(model, "hf_device_map", {}).values()):
     print("WARNING: part of the model is on the CPU — training will be very slow. Check that 2×T4 is selected.")
 DEVICE = model.get_input_embeddings().weight.device
