@@ -814,6 +814,12 @@ acc_of = lambda tag, ids: float(np.mean([np.argmax(STORE[(i, tag)]) == GOLD[i] f
 def opt_step():
     """One optimiser step. The fp16 loss scaler skips the first few (overflow while it calibrates), so the optimiser's
     state is created at the first real step: on an out-of-memory error there, free the cache and retry once."""
+    if not any(p.grad is not None for p in params):
+        # every question of this group was an easy extra (no backward pass): nothing to apply. The scaler cannot
+        # step without gradients, so skip the step; the learning-rate schedule still advances
+        STATE["empty_steps"] = STATE.get("empty_steps", 0) + 1
+        STATE["opt_steps"] += 1
+        return
     for g in optimizer.param_groups:
         g["lr"] = lr_at(STATE["opt_steps"])
     scaler.unscale_(optimizer)
@@ -946,7 +952,8 @@ model.eval()
 free_gpu()
 print(f"\nTraining {'finished' if finished else 'paused'} at {hours():.2f} h: epochs done {STATE['epochs_done']}, "
       f"{STATE['opt_steps']}/{TOTAL_STEPS} optimiser steps, {STATE['skipped']} skipped, {STATE['oom']} out-of-memory retries, "
-      f"{STATE.get('easy_skipped', 0)} easy extra questions without a backward pass")
+      f"{STATE.get('easy_skipped', 0)} easy extra questions without a backward pass "
+      f"({STATE.get('empty_steps', 0)} optimiser steps had nothing to apply)")
 if STATE["epoch_eval"]:
     print("held-out check after each epoch:", {f"e{k}": round(v, 4) for k, v in STATE["epoch_eval"].items()})
 
