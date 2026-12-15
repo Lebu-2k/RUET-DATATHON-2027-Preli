@@ -25,7 +25,12 @@
 # speed and the number of sessions the whole run needs (expect ≈ 5 sessions; decide after the first 20 minutes
 # whether to set `EXTRA_PER_EPOCH` to a number (e.g. 1500: the most relevant 1,500 of each epoch's part) or lower `EPOCHS`, and do not change the settings after that).
 #
-# **fp16 safety.** The T4 computes in fp16 (max 65,504). An *fp16 guard* clamps every projection, norm and layer
+# **GPU memory.** Gradient checkpointing is the *reentrant* kind: the other kind never freed the activations of a
+# forward pass that got no backward pass (each easy extra question, ≈ 0.5–1 GB), which ran the GPUs out of memory
+# within minutes. A 10-second check before training stops the run if any memory is left behind, and the log shows
+# memory in use every 25 steps (the run stops if it grows by more than 1 GB).
+#
+# **fp16 safety.** The T4 computes in fp16 (max 65,504; measured peak 408, so off by default). An *fp16 guard* clamps every projection, norm and layer
 # of the language model to ±60,000 (no effect on normal values), so an overflow cannot become NaN. If a loss is
 # still non-finite, a one-time diagnosis prints the first module that went non-finite (with and without the adapter);
 # 16 in a row roll the adapter back to its last good weights with half the learning rate (at most 3 times).
@@ -120,7 +125,7 @@ MAX_MEMORY = {0: "9.5GiB", 1: "14GiB"}    # model weights per GPU. GPU 0 also ho
                                           # vision tower, and peaked at 12.9 of 14.6 GB with 10.5 (out of memory)
 CPU_OFFLOAD_GIB = 24
 LIMIT_TRAIN = None              # e.g. 40 for a dry run
-FP16_GUARD = True               # clamp activations of the language model to the fp16 range (±60,000): an overflow
+FP16_GUARD = False              # (not needed: measured peak 408 vs the fp16 limit 65,504) clamp activations of the language model to the fp16 range (±60,000): an overflow
                                 # becomes a large finite number instead of inf → NaN (as T5 does in fp16)
 HEALTH_MIN_ACC = 0.35           # stop the session if training accuracy over 25 steps falls below this (broken run;
                                 # the model starts at ≈ 0.8, guessing is 0.2). None = no check
@@ -638,7 +643,12 @@ def load_scores(path):
 TARGET_RE = (r".*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)"
              + (r"|mlp\.(gate_proj|up_proj|down_proj)" if TARGETS == "all" else "") + ")")
 model.config.use_cache = False
-model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+# reentrant checkpointing: the non-reentrant kind keeps a reference cycle through the C++ autograd graph whenever a
+# forward pass gets no backward pass (an easy extra question, or an out-of-memory error part-way): its saved
+# activations (≈ 0.5–1 GB each) were never freed, and the run ran out of GPU memory after a few dozen questions.
+# Same gradients (checked); needs the input embeddings to require grad.
+model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+model.enable_input_require_grads()
 mine = states(RUN_NAME)
 RESUME_DIR = mine[-1][2] if mine and (mine[-1][2] / "latest" / "adapter_config.json").is_file() else None
 if RESUME_DIR:
@@ -1040,6 +1050,19 @@ bad_streak = oom_streak = 0
 DIAG_DONE = False
 win_seen0, win_skip0 = STATE["seen"], STATE["skipped"]
 assert all(bool(torch.isfinite(p).all()) for p in params), "the adapter loaded with non-finite weights"
+mem_now = lambda: sum(torch.cuda.memory_allocated(d) for d in range(N_GPU)) / 2**30 if HAS_CUDA else 0.0
+if HAS_CUDA:   # pre-flight (≈ 10 s): a forward pass without backward must not leave GPU memory behind
+    free_gpu()
+    m0 = mem_now()
+    for _ in range(2):
+        _r = (FIT + EXTRA)[0]
+        float(letter_logits([_r], "full", TRAIN_SOFT)[0, 0].detach())
+    free_gpu()
+    _leak = mem_now() - m0
+    print(f"memory check: {m0:.2f} GB in use at rest, {_leak * 1024:+.0f} MB after 2 forward passes without backward")
+    if _leak > 0.1:
+        raise RuntimeError(f"GPU memory leak: {_leak:.2f} GB left behind by 2 forward passes; stopping before training")
+MEM_REST = mem_now()
 while STATE["epoch"] <= LAST_EPOCH and not stopped:
     e = STATE["epoch"]
     if STATE["plan"] is None:
@@ -1143,6 +1166,8 @@ while STATE["epoch"] <= LAST_EPOCH and not stopped:
                       + (f", {win_skip} non-finite" if win_skip else "")
                       + f", overflow-skipped steps {STATE.get('overflow_steps', 0)}"
                       + (f", fp16 guard clamped {LOG[-1]['clamped']} values" if LOG[-1]['clamped'] else "")
+                      + (f", {STATE['oom']} out-of-memory so far" if STATE["oom"] else "")
+                      + (f" | memory in use {mem_now():.1f} GB (at start {MEM_REST:.1f})" if HAS_CUDA else "")
                       + (f" | peak memory {mem()}" if STATE["opt_steps"] % 100 == 0 else ""))
                 pd.DataFrame(LOG).to_csv(OUTPUT / "train_log.csv", index=False)
                 # health check: stop at once (instead of burning GPU hours) if training has visibly broken. The model
@@ -1154,6 +1179,11 @@ while STATE["epoch"] <= LAST_EPOCH and not stopped:
                     broken = f"training accuracy fell to {run_hit / run_n:.2f} (loss {run_loss / run_n:.2f})"
                 elif STATE.get("overflow_steps", 0) > 50 and STATE.get("overflow_steps", 0) > 0.2 * STATE["opt_steps"]:
                     broken = f"{STATE['overflow_steps']} of {STATE['opt_steps']} steps had inf/NaN gradients"
+                if HAS_CUDA and not broken and mem_now() > MEM_REST + 1.0:
+                    free_gpu()
+                    if mem_now() > MEM_REST + 1.0:
+                        broken = (f"GPU memory in use grew from {MEM_REST:.1f} to {mem_now():.1f} GB between steps "
+                                  "(a leak: it would end in out-of-memory errors)")
                 if broken:
                     raise RuntimeError(f"training is broken: {broken}. Stopped to save GPU time; the last saved "
                                        "state (latest/) passed this check. Lower LR before continuing.")
