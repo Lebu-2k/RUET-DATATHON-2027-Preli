@@ -54,6 +54,7 @@ import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")  # less fragmentation (set before torch)
 import numpy as np
 import torch
 
@@ -424,36 +425,45 @@ def run_probe(items, cfg, proc, devices, dtype, log=print):
         visual_real = type(visual)._from_config(vcfg) if hasattr(type(visual), "_from_config") else type(visual)(vcfg)
         visual_real.load_state_dict({k: v.to(vis_dtype) for k, v in vstate.items()}, strict=True)
         visual_real = visual_real.to(dev0, vis_dtype).eval()
-        emb = raw[emb_key].to(dev0, dtype)
-        del raw, vstate
+        del vstate
+        # (a) images first, alone on GPU 0; features (small) wait on the CPU. Nothing else is on the GPUs yet.
+        feats_cpu = {}
+        with torch.no_grad():
+            for i in members:
+                e = enc[i]
+                ck = items[i].get("img_key", ("item", i))
+                if ck in feats_cpu:
+                    continue
+                o = visual_real(e["pixel_values"].to(dev0, vis_dtype), grid_thw=e["image_grid_thw"].to(dev0))
+                feats = (o.pooler_output if hasattr(o, "pooler_output") else o)
+                if isinstance(feats, (list, tuple)):
+                    feats = torch.cat(list(feats), 0)
+                feats_cpu[ck] = feats.to("cpu", dtype)
+                del o, feats
+        del visual_real
+        gc.collect()
+        torch.cuda.empty_cache() if torch.cuda.is_available() else None
+        # (b) token embeddings on the CPU (the 2.5 GB table never goes to a GPU), image features inserted, then
+        # each question's hidden states go to the GPU with the least load. GPU 0 also unpacks every layer's
+        # weights, so it gets ~15% fewer questions.
+        emb = raw[emb_key].to(dtype)
+        del raw
         H, POS, LAST, DEV = {}, {}, {}, {}
         dev_load = {d: 0 for d in devices}
-        img_cache = {}
         for i in members:
             e = enc[i]
-            d = min(devices, key=lambda x: dev_load[x])
+            d = min(devices, key=lambda x: dev_load[x] * (1.15 if x == dev0 and len(devices) > 1 else 1.0))
             dev_load[d] += lens[i]
             ids = e["input_ids"][0]
-            with torch.no_grad():
-                h = emb[ids.to(dev0)]
-                ck = items[i].get("img_key")
-                if ck is not None and ck in img_cache:
-                    feats = img_cache[ck]
-                else:
-                    o = visual_real(e["pixel_values"].to(dev0, vis_dtype), grid_thw=e["image_grid_thw"].to(dev0))
-                    feats = (o.pooler_output if hasattr(o, "pooler_output") else o)
-                    if isinstance(feats, (list, tuple)):
-                        feats = torch.cat(list(feats), 0)
-                    feats = feats.to(dtype)
-                    if ck is not None:
-                        img_cache = {ck: feats}  # an item's orders are consecutive: keep only the last image
-                mask = ids.to(dev0) == image_token_id
-                assert int(mask.sum()) == feats.shape[0], (int(mask.sum()), feats.shape)
-                h[mask] = feats
+            feats = feats_cpu[items[i].get("img_key", ("item", i))]
+            h = emb[ids]
+            mask = ids == image_token_id
+            assert int(mask.sum()) == feats.shape[0], (int(mask.sum()), feats.shape)
+            h[mask] = feats
             H[i] = h[None].to(d)
             POS[i] = mrope_positions(ids, e["image_grid_thw"], image_token_id, merge).to(d)
             LAST[i], DEV[i] = lens[i] - 1, d
-        del visual_real, emb, img_cache
+        del emb, feats_cpu
         gc.collect()
         torch.cuda.empty_cache() if torch.cuda.is_available() else None
         W.done_with(0)
