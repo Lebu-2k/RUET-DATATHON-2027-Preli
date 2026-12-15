@@ -688,8 +688,8 @@ params = [p for p in model.parameters() if p.requires_grad]
 try:
     import bitsandbytes as bnb
     assert HAS_CUDA
-    optimizer = bnb.optim.PagedAdamW8bit(params, lr=LR, weight_decay=0.0)   # paged: can spill to CPU, no crash
-    OPT_NAME = "PagedAdamW8bit"
+    optimizer = bnb.optim.AdamW8bit(params, lr=LR, weight_decay=0.0)   # NOT the paged one: with the model split
+    OPT_NAME = "AdamW8bit"                                             # over 2 GPUs it turned the weights into NaN
 except (ImportError, AssertionError, AttributeError):
     optimizer = torch.optim.AdamW(params, lr=LR, weight_decay=0.0)
     OPT_NAME = "AdamW"
@@ -824,6 +824,7 @@ def opt_step():
         g["lr"] = lr_at(STATE["opt_steps"])
     scaler.unscale_(optimizer)
     torch.nn.utils.clip_grad_norm_(params, 1.0)
+    backup = [p.detach().to("cpu", copy=True) for p in params]   # ~1 GB, <1% of a step's time
     for attempt in (1, 2):
         try:
             scaler.step(optimizer)
@@ -835,6 +836,17 @@ def opt_step():
                 print(f"WARNING: optimiser step {STATE['opt_steps']} skipped (out of GPU memory)")
     scaler.update()
     optimizer.zero_grad(set_to_none=True)
+    if not all(bool(torch.isfinite(p).all()) for p in params):
+        # a step must never leave NaN/inf in the adapter: undo it and restart the optimiser's moments
+        with torch.no_grad():
+            for p, b in zip(params, backup):
+                p.copy_(b.to(p.device))
+        optimizer.state.clear()
+        STATE["nan_steps"] = STATE.get("nan_steps", 0) + 1
+        print(f"WARNING: optimiser step {STATE['opt_steps']} produced non-finite weights: undone "
+              f"({STATE['nan_steps']} so far)")
+        if STATE["nan_steps"] > 3:
+            raise RuntimeError("repeated non-finite optimiser steps: lower LR")
     STATE["opt_steps"] += 1
 
 
@@ -848,6 +860,8 @@ model.train()
 optimizer.zero_grad(set_to_none=True)
 stopped = False
 SEEN0 = STATE["seen"]
+bad_streak = 0
+assert all(bool(torch.isfinite(p).all()) for p in params), "the adapter loaded with non-finite weights"
 while STATE["epoch"] <= LAST_EPOCH and not stopped:
     e = STATE["epoch"]
     if STATE["plan"] is None:
@@ -897,6 +911,14 @@ while STATE["epoch"] <= LAST_EPOCH and not stopped:
                 STATE["wrong_cur"].append(idx)
         else:
             STATE["skipped"] += 1
+            bad_streak += 1
+            if bad_streak >= 3 * GRAD_ACCUM:
+                fin = all(bool(torch.isfinite(p).all()) for p in params)
+                raise RuntimeError(f"{bad_streak} questions in a row gave a non-finite loss; adapter weights are "
+                                   f"{'finite: the forward pass overflows in fp16' if fin else 'NOT finite'}. "
+                                   "Nothing was saved from this state.")
+        if loss is not None and torch.isfinite(loss):
+            bad_streak = 0
         STATE["pos"] = j + 1
         STATE["seen"] += 1
         bar.update(1)
@@ -915,7 +937,7 @@ while STATE["epoch"] <= LAST_EPOCH and not stopped:
             if STATE["opt_steps"] % 25 == 0:
                 LOG.append(dict(epoch=e, step=STATE["opt_steps"], seen=STATE["seen"], hours=round(hours(), 3),
                                 loss=run_loss / max(run_n, 1), train_acc=run_hit / max(run_n, 1),
-                                lr=optimizer.param_groups[0]["lr"], skipped=STATE["skipped"], oom=STATE["oom"]))
+                                lr=lr_at(STATE["opt_steps"]), skipped=STATE["skipped"], oom=STATE["oom"]))
                 print(f"  epoch {e} step {LOG[-1]['step']}/{TOTAL_STEPS}: loss {LOG[-1]['loss']:.3f}, "
                       f"train accuracy {LOG[-1]['train_acc']:.2f}, lr {LOG[-1]['lr']:.1e}"
                       + (f" | peak memory {mem()}" if STATE["opt_steps"] % 100 == 0 else ""))
