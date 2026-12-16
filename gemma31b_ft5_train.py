@@ -125,6 +125,8 @@ MAX_MEMORY = {0: "9.5GiB", 1: "14GiB"}    # model weights per GPU. GPU 0 also ho
                                           # vision tower, and peaked at 12.9 of 14.6 GB with 10.5 (out of memory)
 CPU_OFFLOAD_GIB = 24
 LIMIT_TRAIN = None              # e.g. 40 for a dry run
+FINISH_AFTER_EPOCH = None       # deadline: end a running run after this epoch (e.g. 2) instead of its planned last one.
+                                # The learning rate then decays to its minimum over the rest of that epoch
 FP16_GUARD = False              # (not needed: measured peak 408 vs the fp16 limit 65,504) clamp activations of the language model to the fp16 range (±60,000): an overflow
                                 # becomes a large finite number instead of inf → NaN (as T5 does in fp16)
 HEALTH_MIN_ACC = 0.35           # stop the session if training accuracy over 25 steps falls below this (broken run;
@@ -666,6 +668,18 @@ if RESUME_DIR:
     model = PeftModel.from_pretrained(model, RESUME_DIR / "latest", is_trainable=True)
     print(f"Continuing run {RUN_NAME} from {RESUME_DIR}: epoch {STATE['epoch']}, {STATE['pos']} questions into it, "
           f"{STATE['opt_steps']} optimiser steps done")
+    if FINISH_AFTER_EPOCH and STATE["start_epoch"] + STATE["epochs"] != FINISH_AFTER_EPOCH:
+        if not (STATE["epoch"] <= FINISH_AFTER_EPOCH and STATE.get("plan")):
+            raise RuntimeError(f"FINISH_AFTER_EPOCH={FINISH_AFTER_EPOCH}: the run is at epoch {STATE['epoch']} "
+                               "(set it to the current epoch or later)")
+        if STATE["epoch"] < FINISH_AFTER_EPOCH:
+            raise RuntimeError("FINISH_AFTER_EPOCH must be the epoch now running (the plan of later epochs depends "
+                               "on the number of epochs)")
+        left = len(STATE["plan"]) - STATE["pos"]
+        STATE["epochs"] = EPOCHS = FINISH_AFTER_EPOCH - STATE["start_epoch"]
+        STATE["total_steps"] = STATE["opt_steps"] + math.ceil(left / GRAD_ACCUM)
+        print(f"FINISH_AFTER_EPOCH: the run now ends after epoch {FINISH_AFTER_EPOCH}; {left} questions left, "
+              f"learning rate decays to {MIN_LR_FRAC * LR:.0e} by step {STATE['total_steps']}")
 else:
     STATE = dict(run_name=RUN_NAME, mode=MODE, epochs=EPOCHS, seed=SEED, teacher=TEACHER, init_from=INIT_FROM,
                  start_epoch=0, epoch=1, extra_n=len(EXTRA), pos=0, plan=None, seen=0, opt_steps=0, skipped=0, oom=0, wrong={},
