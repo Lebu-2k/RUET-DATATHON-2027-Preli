@@ -669,17 +669,20 @@ if RESUME_DIR:
     print(f"Continuing run {RUN_NAME} from {RESUME_DIR}: epoch {STATE['epoch']}, {STATE['pos']} questions into it, "
           f"{STATE['opt_steps']} optimiser steps done")
     if FINISH_AFTER_EPOCH and STATE["start_epoch"] + STATE["epochs"] != FINISH_AFTER_EPOCH:
-        if not (STATE["epoch"] <= FINISH_AFTER_EPOCH and STATE.get("plan")):
-            raise RuntimeError(f"FINISH_AFTER_EPOCH={FINISH_AFTER_EPOCH}: the run is at epoch {STATE['epoch']} "
-                               "(set it to the current epoch or later)")
-        if STATE["epoch"] < FINISH_AFTER_EPOCH:
-            raise RuntimeError("FINISH_AFTER_EPOCH must be the epoch now running (the plan of later epochs depends "
-                               "on the number of epochs)")
-        left = len(STATE["plan"]) - STATE["pos"]
+        if STATE["epoch"] > FINISH_AFTER_EPOCH or (STATE["epoch"] == FINISH_AFTER_EPOCH and not STATE.get("plan")):
+            raise RuntimeError(f"FINISH_AFTER_EPOCH={FINISH_AFTER_EPOCH}: the run is already at epoch {STATE['epoch']}")
+        STATE.setdefault("extra_parts", STATE["epochs"])   # later epochs keep their share of the extra questions
         STATE["epochs"] = EPOCHS = FINISH_AFTER_EPOCH - STATE["start_epoch"]
+        left = (len(STATE["plan"]) - STATE["pos"]) if STATE.get("plan") else 0
+        k = STATE["extra_parts"]
+        for e_ in range(STATE["epoch"] + (1 if STATE.get("plan") else 0), FINISH_AFTER_EPOCH + 1):
+            n_x = len(EXTRA_ORDER[(e_ - STATE["start_epoch"] - 1) % k::k]) if EXTRA and EXTRA_PER_EPOCH else 0
+            n_x = n_x if EXTRA_PER_EPOCH == "all" else min(n_x, int(EXTRA_PER_EPOCH or 0))
+            left += len(FIT) + n_x + (HARD_REPLAY_MAX and min(HARD_REPLAY_MAX, int(0.15 * len(FIT)))) \
+                + (min(PSEUDO_PER_EPOCH, len(PSEUDO)) if STATE["teacher"] else 0)
         STATE["total_steps"] = STATE["opt_steps"] + math.ceil(left / GRAD_ACCUM)
-        print(f"FINISH_AFTER_EPOCH: the run now ends after epoch {FINISH_AFTER_EPOCH}; {left} questions left, "
-              f"learning rate decays to {MIN_LR_FRAC * LR:.0e} by step {STATE['total_steps']}")
+        print(f"FINISH_AFTER_EPOCH: the run now ends after epoch {FINISH_AFTER_EPOCH}; ≈ {left} questions left, "
+              f"learning rate decays to {MIN_LR_FRAC * LR:.0e} by step ≈ {STATE['total_steps']}")
 else:
     STATE = dict(run_name=RUN_NAME, mode=MODE, epochs=EPOCHS, seed=SEED, teacher=TEACHER, init_from=INIT_FROM,
                  start_epoch=0, epoch=1, extra_n=len(EXTRA), pos=0, plan=None, seen=0, opt_steps=0, skipped=0, oom=0, wrong={},
@@ -880,7 +883,7 @@ FIRST_EPOCH, LAST_EPOCH = STATE["start_epoch"] + 1, STATE["start_epoch"] + STATE
 def extra_part(e):
     """Epoch e's share of the ranked pool: rank k goes to part k mod EPOCHS, so every epoch gets a similar mix and
     no question repeats within a run; with a number, the most relevant N of that part."""
-    k = STATE["epochs"]
+    k = STATE.get("extra_parts", STATE["epochs"])
     part = EXTRA_ORDER[(e - STATE["start_epoch"] - 1) % k::k]
     return part if EXTRA_PER_EPOCH == "all" else part[:int(EXTRA_PER_EPOCH)]
 
