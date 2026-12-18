@@ -36,6 +36,9 @@ QWEN_HELDOUT = ["qwen9b-dora-e3-rot5__train__bn__rev__*.npz", "qwen9b-dora-e3-no
 QWEN_ORDERS = 2                 # option orders Qwen would use in Stage 2 (its file must hold at least this many)
 STAGE2 = dict(n=10_000, budget_h=12.0, overhead_h=0.75, qwen_secs=0.51)   # Qwen s/question per option order, 2×T4
 LIMIT = None                    # e.g. 20 for a dry run
+ADAPTER_PATH = None             # e.g. "eftiaralam/notebook661887c38b": which attached adapter to use when several are
+                                # attached (part of its path). None: the only one attached (stops if there are several)
+RESUME_ANY_CHECKPOINT = False   # True: resume from a checkpoint even if it cannot be shown to come from this adapter
 FP16_GUARD = True               # clamp language-model activations to ±60,000 (as the ft5 fine-tune trains): a no-op
                                 # unless an activation would overflow fp16 (inf → NaN); then it keeps the answer finite
 
@@ -100,7 +103,26 @@ SPLITS = ["heldout", "test"] if SPLIT == "auto" else [SPLIT]
 print(f"data {DATA} | will run: {SPLITS} | held-out {len(HELD_ROWS)}, test {len(TEST_ROWS)}")
 
 # %% Model + adapter (same loading and T4 fixes as the fine-tune notebook)
-ADAPTER_DIR = next((p.parent for p in sorted(INPUT.rglob("adapter_config.json"))), None)
+_ADS = sorted({p.parent for p in INPUT.rglob("adapter_config.json") if ".ipynb_checkpoints" not in str(p)})
+if ADAPTER_PATH:
+    _ADS = [a for a in _ADS if ADAPTER_PATH in str(a)]
+if len(_ADS) > 1:
+    raise RuntimeError("several adapters attached; set ADAPTER_PATH to one of: " + ", ".join(map(str, _ADS)))
+ADAPTER_DIR = _ADS[0] if _ADS else None
+
+
+def _adapter_fp(d):
+    """identity of an adapter: size + md5 of the first 8 MB of its weights (checkpoints remember which adapter made them)"""
+    import hashlib
+    f = next((Path(d) / n for n in ("adapter_model.safetensors", "adapter_model.bin") if (Path(d) / n).is_file()), None)
+    if f is None:
+        return "none"
+    with open(f, "rb") as fh:
+        return f"{f.stat().st_size}-{hashlib.md5(fh.read(8 << 20)).hexdigest()[:16]}"
+
+
+ADAPTER_FP = _adapter_fp(ADAPTER_DIR) if ADAPTER_DIR else "dry"
+print(f"adapter: {ADAPTER_DIR} (fingerprint {ADAPTER_FP})")
 assert ADAPTER_DIR or DRY, "attach the fine-tune run's output (the folder with adapter/adapter_config.json)"
 if not DRY:
     import torch
@@ -381,24 +403,41 @@ def run(SPLIT, do_tiles=True):
     ck_in = [p for p in INPUT.rglob(CK_NAME)] + ([OUTPUT / CK_NAME] if (OUTPUT / CK_NAME).exists() else [])
     Lb, db = np.zeros((N, 5)), np.zeros(N, bool)
     Lt, dt_ = None, None
-    if ck_in:
-        z = np.load(ck_in[-1], allow_pickle=False)
-        if [str(i) for i in z["ids"]] == IDS:
-            Lb, db = z["Lb"], z["db"]
-            if z["Lt"].size:
-                Lt, dt_ = z["Lt"], z["dt"]
-            print(f"resuming from {ck_in[-1]}: first look {int(db.sum())}/{N}, tiled {0 if dt_ is None else int(dt_.sum())}")
+    for cand in reversed(ck_in):      # newest first; only a checkpoint made by THIS adapter is used
+        z = np.load(cand, allow_pickle=False)
+        if [str(i) for i in z["ids"]] != IDS:
+            continue
+        fp = str(z["adapter"]) if "adapter" in z.files else None
+        if fp is not None and fp != ADAPTER_FP and not RESUME_ANY_CHECKPOINT:
+            print(f"NOT resuming from {cand}: made by another adapter ({fp} ≠ {ADAPTER_FP})")
+            continue
+        if fp is None and not RESUME_ANY_CHECKPOINT and not DRY:
+            # older checkpoint without the adapter's identity: re-score 2 of its first looks and compare
+            done_k = [k for k in range(N) if z["db"][k]][:2]
+            if done_k:
+                again = first_look([ROWS[k] for k in done_k])
+                diff = float(np.abs(np.asarray(again) - z["Lb"][done_k]).max())
+                if diff > 0.3:
+                    print(f"NOT resuming from {cand}: its first looks differ from this adapter's by {diff:.2f} "
+                          "(another adapter?). Set RESUME_ANY_CHECKPOINT = True only if you are sure")
+                    continue
+                print(f"checkpoint {cand} has no adapter identity; 2 first looks re-scored, differ by {diff:.3f}: same adapter")
+        Lb, db = z["Lb"], z["db"]
+        if z["Lt"].size:
+            Lt, dt_ = z["Lt"], z["dt"]
+        print(f"resuming from {cand}: first look {int(db.sum())}/{N}, tiled {0 if dt_ is None else int(dt_.sum())}")
+        break
 
 
     def save_ck():
         np.savez(OUTPUT / CK_NAME, ids=np.array(IDS), Lb=Lb, db=db, Lt=Lt if Lt is not None else np.zeros(0),
-                 dt=dt_ if dt_ is not None else np.zeros(0, bool))
+                 dt=dt_ if dt_ is not None else np.zeros(0, bool), adapter=np.array(ADAPTER_FP))
 
 
     # first looks already measured by the fine-tune notebook (eval_scores.jsonl, tag ft_full560 / test_ft_full560)
     store_tag = "ft_full560" if SPLIT == "heldout" else "test_ft_full560"
     pos = {i: k for k, i in enumerate(IDS)}
-    for f in INPUT.rglob("eval_scores*.jsonl"):
+    for f in (ADAPTER_DIR.parent.rglob("eval_scores*.jsonl") if ADAPTER_DIR else []):   # this adapter's run only
         for line in open(f, encoding="utf-8"):
             try:
                 r = json.loads(line)
@@ -437,10 +476,13 @@ def run(SPLIT, do_tiles=True):
         assert np.array_equal(old_esc, esc[:len(dt_)]), "first looks changed since the earlier run: cannot extend"
         print(f"extending the earlier tiled pass: {int(dt_.sum())} of {len(dt_)} kept, {N_ESC - len(dt_)} more to tile")
         dt_ = np.r_[dt_, np.zeros(N_ESC - len(dt_), bool)]
+    elif Lt is not None and len(dt_) > N_ESC:
+        # an earlier run tiled a larger share: keep all of it (this run only tiles up to N_ESC, nothing is lost)
+        esc = np.argsort(np.where(db, margin, np.inf))[:len(dt_)]
     elif Lt is None or len(dt_) != N_ESC:
         Lt, dt_ = Lb.copy(), np.zeros(N_ESC, bool)
     t1, last, fails, n_new = time.time(), 0.0, 0, 0
-    for m, j in enumerate(esc):
+    for m, j in enumerate(esc[:N_ESC]):
         if dt_[m]:
             continue
         if time.time() > DEADLINE - 10 * 60:
