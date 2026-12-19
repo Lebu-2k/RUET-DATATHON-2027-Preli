@@ -22,9 +22,10 @@
 # **100% tiled**, `ckpt_ft31_test.npz`); the recipe's Qwen files (`qwen3.5-9b-ft-e3__…`, `qwen3.5-9b-ftx-e3__…`).
 
 # %% Settings
-ADAPTERS = {                    # name: part of the path of that adapter's tiled-pipeline output (folder of its ckpt files)
-    "ft31": "ft31-tiled-pipeline-30-90",
-    "ft2": "notebookfc2565c3f7",               # ← the notebook that ran ft31_tiled_pipeline with ft2's adapter
+ADAPTERS = {      # name: (part of the path of its HELD-OUT ckpt_ft31_heldout.npz, part of the path of its TEST ckpt_ft31_test.npz)
+    "ft31": ("ft31-tiled-pipeline-30-90", "ft31-tiled-pipeline-30-90"),
+    # ft2: held-out = its FIRST-LOOK file (the one final-submission-creation uses); then ft2 is never tiled
+    "ft2": ("gemma4-31b-ft2-full560__train__*.npz", "ft2-tiled-2"),
 }
 QWEN_FILES = {"e3": "qwen3.5-9b-ft-e3__{sp}__*", "ftx": "qwen3.5-9b-ftx-e3__{sp}__*"}
 QWEN_SETS = {"both": ["e3", "ftx"], "ftx": ["ftx"], "e3": ["e3"]}
@@ -192,19 +193,33 @@ def cv(esc, mem, Q, y):
 # ---- load both adapters' pipeline outputs
 H = None
 MH, MT = {}, {}
-for a, slug in ADAPTERS.items():
-    fh = [f for f in find_all("ckpt_ft31_heldout.npz") if slug in f]
-    ft = [f for f in find_all("ckpt_ft31_test.npz") if slug in f]
-    if not fh or not ft:
-        raise FileNotFoundError(f"{a}: attach its ft31_tiled_pipeline output (path containing '{slug}') "
-                                "with ckpt_ft31_heldout.npz and ckpt_ft31_test.npz")
+print("checkpoints found:", find_all("ckpt_ft31_*.npz"))
+for a, (slug_h, slug_t) in ADAPTERS.items():
+    fh = find_all(slug_h) if slug_h.endswith(".npz") else [f for f in find_all("ckpt_ft31_heldout.npz") if slug_h in f]
+    ft = [f for f in find_all("ckpt_ft31_test.npz") if slug_t in f]
+    if len(fh) != 1 or len(ft) != 1:
+        raise FileNotFoundError(f"{a}: need exactly one ckpt_ft31_heldout.npz under a path containing '{slug_h}' (found "
+                                f"{fh}) and one ckpt_ft31_test.npz under '{slug_t}' (found {ft}): fix ADAPTERS")
     if H is None:
         H = [str(i) for i in np.load(fh[0], allow_pickle=False)["ids"]]
-    MH[a], MT[a] = load_ck(fh[0], H), load_ck(ft[0], TEST)
+    if slug_h.endswith(".npz"):      # a first-look probability file: no tiled answers on held-out
+        z = np.load(fh[0], allow_pickle=False)
+        P = np.asarray(z["probs"], float)
+        P = P if P.ndim == 2 else P.mean(1)
+        pos = {str(i): k for k, i in enumerate(z["ids"])}
+        Lb = np.log(np.clip(P / P.sum(1, keepdims=True), 1e-9, 1))[[pos[i] for i in H]]
+        MH[a] = dict(Lb=Lb, Lt=Lb.copy(), tiled=np.zeros(len(H), bool), fp="?")
+    else:
+        MH[a] = load_ck(fh[0], H)
+    MT[a] = load_ck(ft[0], TEST)
+    if "?" not in (MH[a]["fp"], MT[a]["fp"]) and MH[a]["fp"] != MT[a]["fp"]:
+        raise RuntimeError(f"{a}: held-out and test checkpoints were made by different adapters")
+    print(f"{a}: test {ft[0]}")
     y = np.array([gold[i] for i in H])
     print(f"{a}: held-out {fh[0]}\n      first look {np.mean(MH[a]['Lb'].argmax(1) == y):.4f}, tiled "
           f"{MH[a]['tiled'].mean():.0%} (held-out) / {MT[a]['tiled'].mean():.0%} (test) | adapter {MH[a]['fp']}")
-    assert MH[a]["tiled"].all(), f"{a}: held-out must be 100% tiled (FRACTION_TILED = 1.0, SPLIT 'heldout')"
+    if not MH[a]["tiled"].all():
+        print(f"      {a}: held-out not fully tiled → used for its first look only (never tiled)")
 y = np.array([gold[i] for i in H])
 names = list(ADAPTERS)
 if len(names) == 2:
@@ -228,9 +243,11 @@ ad_sets = [tuple(names)] + [(a,) for a in names] if len(names) == 2 else [tuple(
 for qs, qn in QWEN_SETS.items():
     QSEC, Qh = qwen_secs(qn), qwen(qn, "train", H)
     for ads in ad_sets:
-        for tile_who in ads:
+        for tile_who in [a for a in ads if MH[a]["tiled"].all()] or [ads[0]]:
             for X in grid:
-                fits = [Yv for Yv in grid if Yv <= X + 1e-9 and hours(QSEC, len(qn), len(ads), X, Yv) <= LIMIT_H]
+                can_tile = MH[tile_who]["tiled"].all()
+                fits = [Yv for Yv in grid if Yv <= X + 1e-9 and (can_tile or Yv == 0)
+                        and hours(QSEC, len(qn), len(ads), X, Yv) <= LIMIT_H]
                 if not fits:
                     continue
                 Y = max(fits)
