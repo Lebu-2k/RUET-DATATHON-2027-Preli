@@ -17,7 +17,7 @@
 # 5-order `qwen3.5-9b-ftx-e3-rot5` files instead).
 
 # %% Settings
-FRACTIONS = [0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.00]
+FRACTIONS = [0.00, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.00]
 BASELINE = 0.30           # the share behind 0.880445
 MIN_GAIN = 0.005          # ≈ 3 of 596 questions
 QWEN_E3 = "qwen3.5-9b-ft-e3__{sp}__*"
